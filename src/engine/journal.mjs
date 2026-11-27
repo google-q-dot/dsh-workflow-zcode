@@ -177,6 +177,76 @@ CREATE TABLE IF NOT EXISTS dwf_session_policy (
 
 const now = () => Date.now()
 
+/**
+ * Statuses a prune may remove. Everything else is somebody's live work.
+ *
+ * The set is deliberately explicit rather than "not pending and not running":
+ * a new status added to `RUN_STATUS` later must not silently become
+ * prunable. It has to be added here on purpose.
+ */
+const PRUNABLE_STATUS = new Set([
+  RUN_STATUS.completed,
+  RUN_STATUS.failed,
+  RUN_STATUS.cancelled,
+])
+
+/**
+ * Validate a `statuses` filter for a prune.
+ *
+ * A non-terminal status is rejected instead of being silently dropped: a
+ * caller that asks to prune `running` runs must get an error, never a quiet
+ * widening of the scope we chose ourselves.
+ *
+ * @param {unknown} value
+ * @returns {Set<string>}
+ */
+function normalisePruneStatuses(value) {
+  const list = Array.isArray(value) ? value : [value]
+  const wanted = new Set()
+  for (const entry of list) {
+    if (typeof entry !== 'string' || entry.trim() === '') {
+      throw new TypeError('pruneRuns: statuses must be a non-empty list of status names')
+    }
+    const status = entry.trim()
+    if (!PRUNABLE_STATUS.has(status)) {
+      throw new RangeError(
+        `pruneRuns: status "${status}" is not a finished status; only ${[...PRUNABLE_STATUS].join(', ')} can be pruned`,
+      )
+    }
+    wanted.add(status)
+  }
+  if (wanted.size === 0) throw new TypeError('pruneRuns: statuses must name at least one status')
+  return wanted
+}
+
+/**
+ * Validate an `olderThanMs` age filter.
+ *
+ * @param {unknown} value
+ * @returns {number} an absolute timestamp cutoff.
+ */
+function normalisePruneAge(value) {
+  const age = typeof value === 'string' && value.trim() !== '' ? Number(value) : value
+  if (typeof age !== 'number' || !Number.isFinite(age) || age < 0) {
+    throw new TypeError('pruneRuns: olderThanMs must be a non-negative number of milliseconds')
+  }
+  return now() - age
+}
+
+/**
+ * Validate a `maxDelete` cap.
+ *
+ * @param {unknown} value
+ * @returns {number}
+ */
+function normalisePruneLimit(value) {
+  const limit = typeof value === 'string' && value.trim() !== '' ? Number(value) : value
+  if (typeof limit !== 'number' || !Number.isFinite(limit) || limit < 1) {
+    throw new TypeError('pruneRuns: maxDelete must be a positive integer')
+  }
+  return Math.trunc(limit)
+}
+
 /** Add a column when an older database does not have it yet. */
 function ensureColumn(db, table, column, definition) {
   const columns = db.prepare(`PRAGMA table_info(${table})`).all()
@@ -198,9 +268,11 @@ const parse = (text) => {
  *
  * @param {object} [options]
  * @param {string} [options.file] database path, or `:memory:` for tests
+ * @param {{ measure: Function, remove: Function }} [options.artifactStore]
+ *   the run's artifact snapshots on disk, so a prune can reclaim them.
  * @returns {Journal}
  */
-export function openJournal({ file = ':memory:' } = {}) {
+export function openJournal({ file = ':memory:', artifactStore } = {}) {
   if (file !== ':memory:') mkdirSync(dirname(file), { recursive: true })
   const db = new DatabaseSync(file)
   db.exec('PRAGMA journal_mode = WAL')
@@ -220,6 +292,10 @@ export function openJournal({ file = ':memory:' } = {}) {
 
   let closed = false
 
+  // The run's artifact snapshots on disk. A prune reclaims them together with
+  // the journal rows, so the journal has to know where they live.
+  const journalArtifactStore = artifactStore
+
   const statements = {
     insertRun: db.prepare(`INSERT INTO dwf_run
       (id, parent_session_id, cwd, name, script_text, script_hash, plan_json, args_json, tool_call_id,
@@ -231,6 +307,10 @@ export function openJournal({ file = ':memory:' } = {}) {
       'SELECT * FROM dwf_run WHERE parent_session_id = ? ORDER BY time_updated DESC LIMIT ?',
     ),
     listRunsByCwd: db.prepare('SELECT * FROM dwf_run WHERE cwd = ? ORDER BY time_updated DESC LIMIT ?'),
+    listRunsForPruning: db.prepare('SELECT * FROM dwf_run ORDER BY time_updated ASC'),
+    listRunsForPruningBySession: db.prepare(
+      'SELECT * FROM dwf_run WHERE parent_session_id = ? ORDER BY time_updated ASC',
+    ),
     listLiveRuns: db.prepare("SELECT * FROM dwf_run WHERE status IN ('pending','running') ORDER BY time_created"),
     failRunningNodes: db.prepare(
       "UPDATE dwf_node SET status = 'failed', error_json = ?, time_updated = ? WHERE run_id = ? AND status = 'running'",
@@ -370,6 +450,10 @@ export function openJournal({ file = ':memory:' } = {}) {
 
   const api = {
     file,
+    // Where this journal's runs keep their artifact snapshots. The publisher
+    // must be pointed at exactly this directory, so that a prune removes the
+    // bytes the publisher wrote.
+    artifactRoot: artifactStore?.artifactRoot,
 
     /** Insert one run row. A duplicate id throws rather than silently reusing. */
     createRun({ id, parentSessionId, cwd, name, scriptText, scriptHash, plan, args, toolCallId, resumedFrom, capsMaxConcurrency = 0 }) {
@@ -450,6 +534,158 @@ export function openJournal({ file = ':memory:' } = {}) {
     deleteRun(id) {
       const result = db.prepare('DELETE FROM dwf_run WHERE id = ?').run(id)
       return Number(result?.changes ?? 0) > 0
+    },
+
+    /**
+     * Remove old finished runs — the journal rows, their children, and their
+     * artifact snapshots on disk.
+     *
+     * A workflow journal only grows: every run keeps its script, its node
+     * rows, its trace and its published artifacts, forever. On a machine that
+     * runs workflows daily that becomes gigabytes under `~/.dsh/zcode-workflow`
+     * with no way to reclaim them. This is the reclaim.
+     *
+     * The safety rules, in order of importance:
+     *
+     * 1. **Only finished runs are ever removed.** A run that is `pending` or
+     *    `running` is skipped and counted in `skippedActiveCount` — it is
+     *    somebody's work in progress, and deleting it would break a live
+     *    controller. A run id that the host currently holds open is skipped
+     *    for the same reason, even if its row somehow says `completed`.
+     * 2. **Nothing is deleted by accident.** `dryRun` defaults to `true`: the
+     *    default call reports what *would* go and touches nothing.
+     * 3. **A caller cannot smuggle an active status past the filter.** A
+     *    `statuses` list naming a non-terminal status is rejected outright
+     *    rather than silently ignored, because a caller that believes it
+     *    scoped the prune must never have it widened by us.
+     * 4. **Deletion is bounded.** `maxDelete` caps how many runs one call may
+     *    remove, and `olderThanMs` keeps recent runs out of scope.
+     *
+     * Disk cleanup happens BEFORE the row is deleted. If the snapshot
+     * directory cannot be removed we keep the journal row, so the run stays
+     * visible and can be retried, instead of leaving orphaned bytes that no
+     * run points at any more.
+     *
+     * @param {object} [options]
+     * @param {boolean} [options.dryRun=true] report only; delete nothing.
+     * @param {number} [options.olderThanMs] only runs settled longer ago than this.
+     * @param {string[]} [options.statuses] only these terminal statuses.
+     * @param {number} [options.maxDelete] cap on how many runs to remove.
+     * @param {string} [options.sessionId] only runs owned by this session.
+     * @param {object} [options.artifactStore] `{ measure, remove }` for snapshots.
+     *   Defaults to the store the journal was opened with.
+     * @param {Iterable<string>} [options.protectedRunIds] run ids to keep.
+     * @returns {{ dryRun: boolean, matchedCount: number, deletedCount: number,
+     *   skippedActiveCount: number, runs: object[] }}
+     */
+    pruneRuns({
+      dryRun = true,
+      olderThanMs,
+      statuses,
+      maxDelete,
+      sessionId,
+      artifactStore: artifactStoreOverride,
+      protectedRunIds,
+    } = {}) {
+      if (closed) {
+        return { dryRun: true, matchedCount: 0, deletedCount: 0, skippedActiveCount: 0, runs: [] }
+      }
+      const artifactStore = artifactStoreOverride ?? journalArtifactStore
+      if (typeof dryRun !== 'boolean') throw new TypeError('pruneRuns: dryRun must be a boolean')
+      const wanted = statuses === undefined ? null : normalisePruneStatuses(statuses)
+      const cutoff = olderThanMs === undefined ? null : normalisePruneAge(olderThanMs)
+      const limit = maxDelete === undefined ? null : normalisePruneLimit(maxDelete)
+      const scope = typeof sessionId === 'string' && sessionId.trim() !== '' ? sessionId.trim() : null
+      const protectedIds = new Set(protectedRunIds ?? [])
+
+      const rows = scope === null
+        ? statements.listRunsForPruning.all()
+        : statements.listRunsForPruningBySession.all(scope)
+
+      const matched = []
+      const skipped = []
+      for (const row of rows) {
+        const run = mapRun(row)
+        if (run === undefined) continue
+        // A live run is never a candidate, whatever the caller asked for.
+        if (!PRUNABLE_STATUS.has(run.status)) {
+          skipped.push(run)
+          continue
+        }
+        if (protectedIds.has(run.id)) {
+          skipped.push(run)
+          continue
+        }
+        if (wanted !== null && !wanted.has(run.status)) continue
+        if (cutoff !== null && !(run.timeUpdated <= cutoff)) continue
+        matched.push(run)
+      }
+
+      // Oldest first, so a cap keeps the runs that have been around longest.
+      matched.sort((a, b) => (a.timeUpdated - b.timeUpdated) || a.id.localeCompare(b.id))
+
+      const selected = limit === null ? matched : matched.slice(0, limit)
+      const runs = []
+      let deletedCount = 0
+      let freedBytes = 0
+
+      for (const run of selected) {
+        const summary = {
+          runId: run.id,
+          status: run.status,
+          sessionId: run.parentSessionId ?? null,
+          updatedAt: run.timeUpdated,
+          createdAt: run.timeCreated,
+          spentTokens: run.spentTokens ?? 0,
+          artifactBytes: 0,
+        }
+        if (artifactStore !== undefined && artifactStore !== null && typeof artifactStore.measure === 'function') {
+          try {
+            summary.artifactBytes = Number(artifactStore.measure(run.id)) || 0
+          } catch {
+            summary.artifactBytes = 0
+          }
+        }
+        if (dryRun) {
+          runs.push(summary)
+          continue
+        }
+        // Disk first: if the snapshots cannot go, the journal row must stay,
+        // so the run is still visible and the cleanup can be retried.
+        let removedBytes = null
+        if (artifactStore !== undefined && artifactStore !== null && typeof artifactStore.remove === 'function') {
+          try {
+            const removed = artifactStore.remove(run.id)
+            if (removed?.removed === true) removedBytes = Number(removed.bytes) || 0
+          } catch {
+            runs.push({ ...summary, deleted: false, error: 'artifact cleanup failed; the journal row was kept' })
+            continue
+          }
+        }
+        const deleted = this.deleteRun(run.id)
+        if (deleted) {
+          deletedCount += 1
+          // The store reports what it actually removed; the measured size is
+          // only a fallback for a journal without an artifact store.
+          freedBytes += removedBytes ?? summary.artifactBytes
+        }
+        runs.push({ ...summary, deleted })
+      }
+
+      return {
+        dryRun,
+        matchedCount: matched.length,
+        deletedCount,
+        skippedActiveCount: skipped.length,
+        runs,
+        skippedRuns: skipped.map((run) => ({
+          runId: run.id,
+          status: run.status,
+          sessionId: run.parentSessionId ?? null,
+          updatedAt: run.timeUpdated,
+        })),
+        freedBytes,
+      }
     },
 
     /**
@@ -614,6 +850,9 @@ export function openJournal({ file = ':memory:' } = {}) {
         if (closed) {
           if (property === 'reconcileInterruptedRuns') return { runs: 0, nodes: 0 }
           if (property === 'isSessionAutoApproved') return false
+          if (property === 'pruneRuns') {
+            return { dryRun: true, matchedCount: 0, deletedCount: 0, skippedActiveCount: 0, runs: [] }
+          }
           return LIST_METHODS.has(property) ? [] : undefined
         }
         return value.apply(target, args)

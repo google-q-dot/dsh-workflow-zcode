@@ -23,6 +23,11 @@ import { copyFile, mkdir, readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
+// The snapshot store's path rules live in one place, so that the publisher
+// (which writes) and the pruner (which deletes) can never disagree about
+// which directory a run owns.
+import { sanitiseSegment } from './storage.mjs'
+
 import { ARTIFACT_KIND } from './journal.mjs'
 
 /** Ceilings from the facade contract. */
@@ -48,9 +53,6 @@ export const PRESET_KINDS = Object.freeze([
 ])
 
 const ID_PATTERN = /^[A-Za-z0-9_.-]+$/u
-
-/** Path-safe segment for the snapshot store; ids already pass ID_PATTERN. */
-const sanitiseSegment = (value) => String(value).replace(/[^A-Za-z0-9_.-]/gu, '_')
 
 /** Content identity for idempotent publishing. */
 const digest = (value) => createHash('sha256').update(value).digest('hex')
@@ -109,6 +111,13 @@ export function createArtifactPublisher({ runId, cwd, journal, snapshotRoot }) {
   // Content artifacts are copied here, under the run id, so a later edit in the
   // workspace cannot silently change what a published version said.
   const snapshots = snapshotRoot ?? join(homedir(), '.dsh', 'zcode-workflow', 'artifacts')
+  // A run id that sanitises to `.` or `..` would make this publisher write
+  // outside the snapshot root. Refuse it up front rather than creating a
+  // directory somewhere the pruner would later refuse to clean up.
+  const runSegment = sanitiseSegment(runId)
+  if (runSegment === '' || runSegment === '.' || runSegment === '..') {
+    throw new ArtifactFatalError(`run id ${JSON.stringify(String(runId))} does not name an artifact directory inside the snapshot root`)
+  }
   /** id → declared kind, so one id cannot become two members. */
   const declared = new Map()
   /** id → serialised spec, for the "same spec is a no-op" rule. */
@@ -339,7 +348,7 @@ export function createArtifactPublisher({ runId, cwd, journal, snapshotRoot }) {
         return { id, version: same.version, kind: ARTIFACT_KIND.file, bytes: info.size, cached: true }
       }
       const extension = extname(absolute)
-      const target = join(snapshots, sanitiseSegment(runId), sanitiseSegment(id), `v${nextVersionPreview(id)}${extension}`)
+      const target = join(snapshots, runSegment, sanitiseSegment(id), `v${nextVersionPreview(id)}${extension}`)
       if (declared.get(id) !== undefined && declared.get(id) !== ARTIFACT_KIND.file) {
         throw new ArtifactFatalError(`artifact id "${id}" is already declared as ${declared.get(id)}`)
       }
@@ -349,7 +358,7 @@ export function createArtifactPublisher({ runId, cwd, journal, snapshotRoot }) {
       const contentType = options.contentType ?? contentTypeOf(path)
       // The artifact's own directory is the one to create; `dirname` here would
       // strip it and leave copyFile with a missing parent.
-      await mkdir(join(snapshots, sanitiseSegment(runId), sanitiseSegment(id)), { recursive: true })
+      await mkdir(join(snapshots, runSegment, sanitiseSegment(id)), { recursive: true })
       await copyFile(absolute, target)
       journal.putArtifact({
         runId,

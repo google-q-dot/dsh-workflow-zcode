@@ -27,6 +27,7 @@ import { compile, loadTypeScript } from './src/compiler.mjs'
 import { FRONTMATTER_ERRORS, normalizeFrontmatter, parseFrontmatterYaml, resolveArgs, splitFrontmatter } from './src/frontmatter.mjs'
 import { openJournal, RUN_STATUS } from './src/engine/journal.mjs'
 import { createArtifactPublisher } from './src/engine/artifacts.mjs'
+import { createArtifactStore } from './src/engine/storage.mjs'
 import { createWorld } from './src/engine/world.mjs'
 import { createActorPool } from './src/engine/actor-pool.mjs'
 import { executeRun } from './src/engine/run-service.mjs'
@@ -97,12 +98,22 @@ Submit either \`script\` (the body) or \`path\` (a saved \`.dwf.ts\` whose front
 /**
  * Open the journal once per plugin instance. It is the run's source of truth:
  * the sidebar panel, the resume path and the failure history all read it.
+ *
+ * The journal is opened with the run's artifact store, so a prune can reclaim
+ * the snapshots on disk together with the rows that point at them. Both must
+ * name the same directory: the publisher writes snapshots under
+ * `settings.snapshotDir` (or the default next to the journal file), and the
+ * store removes exactly there.
  */
 function openRunJournal(settings) {
   const file = settings.journalFile !== ''
     ? settings.journalFile
     : join(homedir(), '.dsh', 'zcode-workflow', 'runs.db')
-  const journal = openJournal({ file })
+  const artifactStore = createArtifactStore({
+    journalFile: file,
+    artifactRoot: settings.snapshotDir,
+  })
+  const journal = openJournal({ file, artifactStore })
   // A previous host process may have died mid-run. Those rows cannot make
   // progress any more; settle them now so the panel stops spinning and resume
   // can pick them up.
@@ -1166,7 +1177,11 @@ async function executeCompiledRun({
     runId,
     cwd: directory,
     journal,
-    ...(settings.snapshotDir === '' ? {} : { snapshotRoot: settings.snapshotDir }),
+    // The journal already resolved where runs keep their snapshots. Pointing
+    // the publisher at exactly that directory is what keeps the two in
+    // agreement: a publisher writing somewhere else would leave snapshots
+    // that no prune could ever reclaim.
+    ...(journal.artifactRoot === undefined ? {} : { snapshotRoot: journal.artifactRoot }),
   })
 
   // Created before anything that observes it: the child spawn, the agent runtime

@@ -22,7 +22,7 @@
 export const ZCODE_SERVICE_NAME = 'zcodeWorkflow'
 
 /** Contract version advertised to `dsh-mcp-bridge`. */
-export const ZCODE_SERVICE_VERSION = '0.2.3'
+export const ZCODE_SERVICE_VERSION = '0.2.4'
 
 /** A failure the bridge can translate into a stable MCP error code. */
 export class WorkflowServiceError extends Error {
@@ -42,6 +42,11 @@ const MAX_LIMIT = 100
 
 function isObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function messageOf(error) {
+  if (error instanceof Error && typeof error.message === 'string' && error.message !== '') return error.message
+  return String(error)
 }
 
 function clampInt(value, fallback, min, max) {
@@ -306,6 +311,65 @@ export function createWorkflowControlService({
       }
       const deleted = journal.deleteRun(run.id)
       return { runId: run.id, deleted: Boolean(deleted) }
+    },
+
+    /**
+     * Remove old finished runs in bulk.
+     *
+     * `deleteRun` removes one run at a time, which does not help a journal
+     * that has accumulated hundreds of finished runs over months. This is the
+     * bulk reclaim: it removes the journal rows, their children and their
+     * artifact snapshots, but only for runs that are genuinely finished.
+     *
+     * The contract is deliberately conservative:
+     *
+     * - `dryRun` defaults to `true`. The default call reports what *would*
+     *   be removed and deletes nothing.
+     * - A run that is `pending` or `running`, or that the host still holds
+     *   open, is never removed and is counted in `skippedActiveCount`.
+     * - `statuses` naming a non-terminal status is rejected, never silently
+     *   widened.
+     * - `maxDelete` caps how many runs one call may remove.
+     *
+     * @param {object} [options]
+     * @param {boolean} [options.dryRun=true]
+     * @param {number} [options.olderThanMs]
+     * @param {string[]} [options.statuses]
+     * @param {number} [options.maxDelete]
+     * @param {string} [options.sessionId]
+     * @returns {Promise<object>}
+     */
+    async pruneRuns({ dryRun = true, olderThanMs, statuses, maxDelete, sessionId } = {}) {
+      if (typeof dryRun !== 'boolean') {
+        throw new WorkflowServiceError('WORKFLOW_BAD_REQUEST', 'dryRun must be a boolean')
+      }
+      if (journal.pruneRuns === undefined) {
+        throw new WorkflowServiceError('WORKFLOW_UNAVAILABLE', 'pruning is not available in this composition')
+      }
+      try {
+        const result = await journal.pruneRuns({
+          dryRun,
+          ...(olderThanMs === undefined ? {} : { olderThanMs }),
+          ...(statuses === undefined ? {} : { statuses }),
+          ...(maxDelete === undefined ? {} : { maxDelete }),
+          ...(typeof sessionId === 'string' && sessionId.trim() !== '' ? { sessionId: sessionId.trim() } : {}),
+          // A run the host still holds a controller for is live work, whatever
+          // its row says. Never let a prune take it.
+          protectedRunIds: [...activeRuns.keys()],
+        })
+        return {
+          dryRun: result.dryRun === true,
+          matchedCount: Number(result.matchedCount ?? 0),
+          deletedCount: Number(result.deletedCount ?? 0),
+          skippedActiveCount: Number(result.skippedActiveCount ?? 0),
+          runs: Array.isArray(result.runs) ? result.runs : [],
+          ...(Array.isArray(result.skippedRuns) ? { skippedRuns: result.skippedRuns } : {}),
+          ...(typeof result.freedBytes === 'number' ? { freedBytes: result.freedBytes } : {}),
+        }
+      } catch (error) {
+        if (error instanceof WorkflowServiceError) throw error
+        throw new WorkflowServiceError('WORKFLOW_BAD_REQUEST', messageOf(error))
+      }
     },
 
     /** Whether a session auto-approves the next workflow execution. */
