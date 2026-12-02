@@ -233,7 +233,7 @@ test('subagent model: a pinned route overrides provider/model but keeps parent l
 })
 
 
-test('launch guards: resume/configure refuse the wrong lifecycle state', async () => {
+test('launch guards: resume refuses settled states and configure updates a live run in place', async () => {
   const journal = openJournal()
   try {
     journal.createRun({ id: 'done', parentSessionId: 's', cwd: '/w', name: 'done', scriptText: 'x', scriptHash: 'h', plan: { source: 'x' }, capsMaxConcurrency: 13 })
@@ -241,14 +241,36 @@ test('launch guards: resume/configure refuse the wrong lifecycle state', async (
     journal.createRun({ id: 'no-plan', parentSessionId: 's', cwd: '/w', name: 'n', capsMaxConcurrency: 13 })
     journal.settleRun('no-plan', { status: RUN_STATUS.failed })
 
-    const base = { ctx: {}, settings: {}, journal, tracking: {} }
+    const base = { ctx: {}, settings: {}, journal, tracking: { activeRuns: new Map() } }
     await assert.rejects(() => startResumeFromUi({ ...base, runId: 'missing' }), /no run/)
     await assert.rejects(() => startResumeFromUi({ ...base, runId: 'done' }), /only a failed or cancelled run/)
     await assert.rejects(() => startResumeFromUi({ ...base, runId: 'no-plan' }), /no stored plan/)
     await assert.rejects(() => configureRunFromUi({ ...base, runId: 'no-plan', overrides: { maxConcurrency: 20 } }), /no stored plan/)
-    // A pending/running run cannot be reconfigured mid-flight.
-    journal.createRun({ id: 'live', parentSessionId: 's', cwd: '/w', name: 'live', capsMaxConcurrency: 13 })
-    await assert.rejects(() => configureRunFromUi({ ...base, runId: 'live', overrides: { maxConcurrency: 20 } }), /stop it before changing settings/)
+
+    // A running run is configured in place: same id, journal updated, no resume.
+    journal.createRun({
+      id: 'live',
+      parentSessionId: 's',
+      cwd: '/w',
+      name: 'live',
+      scriptText: 'x',
+      scriptHash: 'h',
+      plan: { source: 'x', maxConcurrency: 13 },
+      capsMaxConcurrency: 13,
+    })
+    journal.markRunning('live')
+    const result = await configureRunFromUi({ ...base, runId: 'live', overrides: { maxConcurrency: 20 } })
+    assert.equal(result.runId, 'live')
+    assert.equal(result.changed, true)
+    assert.equal(result.live, false, 'no live handle in this fixture: journal-only, never a new run')
+    assert.match(result.liveReport.reason, /no live handle/)
+    assert.equal(journal.getRun('live').status, RUN_STATUS.running)
+    assert.equal(journal.getRun('live').plan.maxConcurrency, 20)
+    assert.equal(journal.getRun('live').capsMaxConcurrency, 20)
+    assert.deepEqual(
+      journal.listEventsOfType('live', 'run-configured').map((event) => event.payload.origin),
+      ['ui'],
+    )
   } finally {
     journal.close()
   }

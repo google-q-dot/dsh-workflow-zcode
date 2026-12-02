@@ -60,26 +60,79 @@ function fakeCtx() {
   }
 }
 
+/** A parent agent whose current model the fixture can move. */
+function parentWith(selection) {
+  return {
+    id: 'parent-session',
+    model: { current: () => selection.current },
+    options: {},
+    session: { requestHeader: () => (selection.current === undefined ? undefined : { config: selection.current }) },
+  }
+}
+
 /** Build a runtime over fakes; `onIdle` runs inside `whenIdle`. */
-function fixture({ onIdle, agentOptions, usageSink } = {}) {
+function fixture({
+  onIdle,
+  agentOptions,
+  usageSink,
+  parentAgent,
+  withModelApi = true,
+  hangWhenIdle = false,
+  selectThrows = false,
+  resumeSelection,
+} = {}) {
   const ctx = fakeCtx()
   const sections = []
   const tools = []
   const directories = []
   const turns = []
   const disposed = []
+  const selections = []
+  const events = []
+  const createdOptions = []
+  const releases = []
+  const parent = parentAgent ?? { id: 'parent-session' }
   let child
 
-  const agents = {
-    async create(options) {
+  const spawnAgent = async (sessionId, options, selectionOverride) => {
+      createdOptions.push(options.agentOptions)
+      const pinned = selectionOverride ?? (options.agentOptions?.provider !== undefined && options.agentOptions?.model !== undefined
+        ? {
+          provider: options.agentOptions.provider,
+          model: options.agentOptions.model,
+          ...(options.agentOptions.reasoningEffort === undefined
+            ? {}
+            : { reasoningEffort: options.agentOptions.reasoningEffort }),
+        }
+        : undefined)
+      const selection = { current: pinned }
       const agent = {
-        id: options.sessionId,
+        id: sessionId,
+        status: 'idle',
         followup(message) {
           turns.push(message)
+          events.push({ kind: 'followup', text: message.content?.[0]?.text })
         },
         whenIdle: async () => {
+          agent.status = 'running'
           if (onIdle !== undefined) onIdle(ctx, options.sessionId, turns.length)
+          if (hangWhenIdle) await new Promise((resolve) => releases.push(resolve))
+          agent.status = 'idle'
         },
+      }
+      if (withModelApi) {
+        agent.model = {
+          current: () => selection.current,
+          select: (next) => {
+            if (selectThrows) throw new Error('select rejected')
+            selections.push({ ...next })
+            selection.current = { ...next }
+            events.push({ kind: 'select', provider: next.provider, model: next.model })
+          },
+        }
+      }
+      agent.session = {
+        requestHeader: () => (selection.current === undefined ? undefined : { config: selection.current }),
       }
       const agentCtx = {
         systemPrompt: { section: (section) => { sections.push(section); return () => {} } },
@@ -90,7 +143,15 @@ function fixture({ onIdle, agentOptions, usageSink } = {}) {
       }
       child = agent
       await options.setup?.(agentCtx, agent)
-      return { agent, dispose: async () => { disposed.push(options.sessionId) } }
+      return { agent, dispose: async () => { disposed.push(sessionId) } }
+  }
+
+  const agents = {
+    create(options) {
+      return spawnAgent(options.sessionId, options)
+    },
+    resume(options) {
+      return spawnAgent(options.resumeSessionId, options, resumeSelection)
     },
   }
 
@@ -98,12 +159,16 @@ function fixture({ onIdle, agentOptions, usageSink } = {}) {
     ctx,
     agents,
     subagents: { sendMessage: async () => { throw new Error('sendMessage must not be used when followup exists') } },
-    parentAgent: { id: 'parent-session' },
+    parentAgent: parent,
     cwd: '/work/project',
     agentOptions,
     usageSink,
   })
-  return { ctx, runtime, sections, tools, directories, turns, disposed, get child() { return child } }
+  return {
+    ctx, runtime, sections, tools, directories, turns, disposed,
+    selections, events, createdOptions, releases,
+    get child() { return child },
+  }
 }
 
 test('a failed turn surfaces as the real error, not an empty reply', async () => {
@@ -338,4 +403,289 @@ test('createChildProcess: skips writing after child exits or closes stdin', asyn
   await new Promise((resolve) => setTimeout(resolve, 5))
 
   assert.equal(child.send({ kind: 'response', id: 'r1', ok: false }), false)
+})
+
+/* -------------------------------------------------------------------------- */
+/* Runtime hot update: switch the model of live subagent sessions.             */
+/* -------------------------------------------------------------------------- */
+
+const flush = async (rounds = 4) => {
+  for (let index = 0; index < rounds; index += 1) await new Promise((resolve) => setImmediate(resolve))
+}
+
+async function waitFor(predicate, message) {
+  for (let round = 0; round < 200; round += 1) {
+    if (predicate()) return
+    await new Promise((resolve) => setTimeout(resolve, 1))
+  }
+  assert.fail(message ?? 'condition was never met')
+}
+
+test('hot model: a fixed switch reaches every live actor', async () => {
+  const kit = fixture()
+  const first = await kit.runtime.createActor({ sessionId: 'sess-a', name: '甲' })
+  const second = await kit.runtime.createActor({ sessionId: 'sess-b', name: '乙' })
+
+  const report = kit.runtime.setSubagentModel({ mode: 'fixed', provider: 'cpa', model: 'gpt-6.1-terra' })
+  assert.equal(report.mode, 'fixed')
+  assert.equal(report.changed, true)
+  assert.deepEqual([...report.applied].sort(), ['sess-a', 'sess-b'])
+  assert.deepEqual(kit.selections, [
+    { provider: 'cpa', model: 'gpt-6.1-terra' },
+    { provider: 'cpa', model: 'gpt-6.1-terra' },
+  ])
+  // The journal's actor row reads this, so it must report the live route, not
+  // the one captured when the actor was created.
+  assert.equal(kit.runtime.modelOf(first), 'cpa/gpt-6.1-terra')
+  assert.equal(kit.runtime.modelOf(second), 'cpa/gpt-6.1-terra')
+  assert.deepEqual(kit.runtime.listActors().map((actor) => actor.model), ['cpa/gpt-6.1-terra', 'cpa/gpt-6.1-terra'])
+
+  // Applying the same choice again is a no-op, not a duplicate session event.
+  const again = kit.runtime.setSubagentModel({ mode: 'fixed', provider: 'cpa', model: 'gpt-6.1-terra' })
+  assert.equal(again.changed, false)
+  assert.deepEqual(again.unchanged.sort(), ['sess-a', 'sess-b'])
+  assert.equal(kit.selections.length, 2)
+  kit.runtime.close()
+})
+
+test('hot model: switching back to session follows the parent, never the old pin', async () => {
+  const parentSelection = { current: { provider: 'parent-p', model: 'parent-m' } }
+  const kit = fixture({
+    parentAgent: parentWith(parentSelection),
+    agentOptions: { provider: 'old-p', model: 'old-m' },
+  })
+  const handle = await kit.runtime.createActor({ sessionId: 'sess-follow', name: '跟随' })
+  assert.equal(kit.runtime.modelOf(handle), 'old-p/old-m')
+
+  kit.runtime.setSubagentModel({ mode: 'fixed', provider: 'pin-p', model: 'pin-m' })
+  assert.equal(kit.runtime.modelOf(handle), 'pin-p/pin-m')
+
+  // The parent moved while the child was pinned: going back to "session" must
+  // adopt the parent's CURRENT route rather than fall back to the creation-time
+  // provider/model or keep the stale pin.
+  parentSelection.current = { provider: 'parent-p2', model: 'parent-m2' }
+  const report = kit.runtime.setSubagentModel({ mode: 'session' })
+  assert.equal(report.mode, 'session')
+  assert.deepEqual(report.applied, ['sess-follow'])
+  assert.deepEqual(kit.selections.at(-1), { provider: 'parent-p2', model: 'parent-m2' })
+  assert.equal(kit.runtime.modelOf(handle), 'parent-p2/parent-m2')
+
+  // A later parent switch must reach the actor before its next turn.
+  parentSelection.current = { provider: 'parent-p3', model: 'parent-m3' }
+  await kit.runtime.sendTurn(handle, { text: '# Task\n继续' })
+  assert.deepEqual(kit.selections.at(-1), { provider: 'parent-p3', model: 'parent-m3' })
+  // Nothing on this path may reuse the old pin or the creation-time route.
+  const routes = kit.selections.map((selection) => `${selection.provider}/${selection.model}`)
+  assert.equal(routes.includes('pin-p/pin-m'), true, 'the explicit pin was applied while it was active')
+  assert.equal(routes.slice(routes.indexOf('parent-p2/parent-m2')).every((route) => route.startsWith('parent-')), true)
+  const kinds = kit.events.map((event) => event.kind)
+  assert.ok(kinds.lastIndexOf('select') < kinds.lastIndexOf('followup'), 'the route is chosen before the turn starts')
+  kit.runtime.close()
+})
+
+test('hot model: a busy turn is never re-routed mid-flight, only at the next turn', async () => {
+  const kit = fixture({ hangWhenIdle: true })
+  const handle = await kit.runtime.createActor({ sessionId: 'sess-busy', name: '忙' })
+
+  const firstTurn = kit.runtime.sendTurn(handle, { text: '# Task\n第一轮' })
+  await waitFor(() => kit.releases.length === 1, 'the first turn should be in flight')
+
+  const report = kit.runtime.setSubagentModel({ mode: 'fixed', provider: 'hot-p', model: 'hot-m' })
+  // A running step must not be re-routed: the selection would apply to the very
+  // step that is already streaming.
+  assert.deepEqual(report.deferred, ['sess-busy'])
+  assert.deepEqual(report.applied, [])
+  assert.equal(kit.selections.length, 0)
+
+  kit.releases.shift()()
+  await firstTurn
+  // The deferred switch is applied as soon as the actor is idle again — still
+  // without cancelling or steering the turn that just ended.
+  assert.deepEqual(kit.selections, [{ provider: 'hot-p', model: 'hot-m' }])
+
+  const secondTurn = kit.runtime.sendTurn(handle, { text: '# Task\n第二轮' })
+  await waitFor(() => kit.releases.length === 1, 'the second turn should be in flight')
+  kit.releases.shift()()
+  await secondTurn
+  assert.equal(kit.turns.length, 2)
+  assert.equal(kit.selections.length, 1, 'the already-applied selection is not duplicated')
+  kit.runtime.close()
+})
+
+test('hot model: an older Host without agent.model degrades instead of lying', async () => {
+  const parentSelection = { current: { provider: 'pp', model: 'pm' } }
+  const kit = fixture({ withModelApi: false, parentAgent: parentWith(parentSelection) })
+  const existing = await kit.runtime.createActor({ sessionId: 'sess-old', name: '旧' })
+
+  const report = kit.runtime.setSubagentModel({ mode: 'fixed', provider: 'new-p', model: 'new-m' })
+  assert.equal(report.changed, false)
+  assert.deepEqual(report.applied, [])
+  assert.deepEqual(report.unsupported, ['sess-old'])
+  assert.match(report.reason, /agent\.model/)
+
+  // New actors CAN use the new route on that Host: creation options still work.
+  const created = await kit.runtime.createActor({ sessionId: 'sess-new', name: '新' })
+  assert.equal(kit.createdOptions.at(-1).provider, 'new-p')
+  assert.equal(kit.createdOptions.at(-1).model, 'new-m')
+  assert.equal(kit.runtime.modelOf(created), 'new-p/new-m')
+
+  // Switching to session must not reuse the pin for actors created afterwards.
+  kit.runtime.setSubagentModel({ mode: 'session' })
+  const followed = await kit.runtime.createActor({ sessionId: 'sess-follow-old', name: '跟随' })
+  assert.equal(kit.createdOptions.at(-1).provider, 'pp')
+  assert.equal(kit.createdOptions.at(-1).model, 'pm')
+  assert.equal(kit.runtime.modelOf(followed), 'pp/pm')
+  // The existing actor is reported as unsupported rather than silently "switched".
+  assert.equal(kit.runtime.modelOf(existing), undefined)
+  kit.runtime.close()
+})
+
+test('hot model: creation options carry the active policy and drop a stale effort', async () => {
+  const kit = fixture({
+    agentOptions: { provider: 'base-p', model: 'base-m', reasoningEffort: 'high', maxTokens: 2048, subagentDepth: 1 },
+  })
+  await kit.runtime.createActor({ sessionId: 'sess-base', name: '基础' })
+  assert.deepEqual(kit.createdOptions.at(-1), {
+    provider: 'base-p', model: 'base-m', reasoningEffort: 'high', maxTokens: 2048, subagentDepth: 1,
+  })
+
+  kit.runtime.setSubagentModel({ mode: 'fixed', provider: 'pin-p', model: 'pin-m' })
+  const pinned = await kit.runtime.createActor({ sessionId: 'sess-pin', name: '钉' })
+  // Omitted effort follows the new adapter's default instead of inheriting the
+  // previous route's effort, which may not even exist there.
+  assert.deepEqual(kit.createdOptions.at(-1), {
+    provider: 'pin-p', model: 'pin-m', maxTokens: 2048, subagentDepth: 1,
+  })
+  assert.equal(kit.runtime.modelOf(pinned), 'pin-p/pin-m')
+
+  kit.runtime.setSubagentModel({ mode: 'fixed', provider: 'pin-p', model: 'pin-m', reasoningEffort: 'low' })
+  const withEffort = await kit.runtime.createActor({ sessionId: 'sess-effort', name: '低' })
+  assert.equal(kit.createdOptions.at(-1).reasoningEffort, 'low')
+  assert.equal(kit.runtime.modelOf(withEffort), 'pin-p/pin-m')
+  kit.runtime.close()
+})
+
+test('hot model: invalid policy and a rejecting adapter are reported, not fatal', async () => {
+  const kit = fixture()
+  const handle = await kit.runtime.createActor({ sessionId: 'sess-reject', name: '拒' })
+  assert.throws(() => kit.runtime.setSubagentModel({ mode: 'fixed', provider: 'p' }), TypeError)
+  assert.throws(() => kit.runtime.setSubagentModel({ mode: 'nonsense' }), TypeError)
+  assert.throws(() => kit.runtime.setSubagentModel('not-a-route'), TypeError)
+
+  const broken = fixture({ selectThrows: true })
+  const brokenHandle = await broken.runtime.createActor({ sessionId: 'sess-broken', name: '坏' })
+  const report = broken.runtime.setSubagentModel({ mode: 'fixed', provider: 'x-p', model: 'x-m' })
+  assert.deepEqual(report.applied, [])
+  assert.equal(report.failed.length, 1)
+  assert.equal(report.failed[0].sessionId, 'sess-broken')
+  assert.match(report.failed[0].message, /select rejected/)
+  // The turn still runs on the previous route instead of failing the whole run.
+  await broken.runtime.sendTurn(brokenHandle, { text: '# Task\n还能跑吗' })
+  assert.equal(broken.turns.length, 1)
+  broken.runtime.close()
+
+  // String forms are accepted for the wiring layer that stores "session" or
+  // "provider/model" the way the plan does.
+  assert.equal(kit.runtime.setSubagentModel('session').mode, 'session')
+  assert.equal(kit.runtime.setSubagentModel('p/m').mode, 'fixed')
+  assert.equal(kit.runtime.modelOf(handle), 'p/m')
+  kit.runtime.close()
+})
+
+test('hot model: resume re-asserts the policy over a recorded session selection', async () => {
+  // A session that recorded a model/selection outranks creation options in the
+  // Host. A resumed actor must therefore be re-pinned explicitly, otherwise the
+  // run would keep using the route recorded by the earlier attempt.
+  const kit = fixture({
+    agentOptions: { provider: 'old-p', model: 'old-m' },
+    resumeSelection: { provider: 'recorded-p', model: 'recorded-m' },
+  })
+  kit.runtime.setSubagentModel({ mode: 'fixed', provider: 'new-p', model: 'new-m' })
+  const handle = await kit.runtime.resumeActor({ sessionId: 'sess-resume', name: '续' })
+
+  assert.equal(kit.runtime.modelOf(handle), 'new-p/new-m')
+  assert.deepEqual(kit.selections.at(-1), { provider: 'new-p', model: 'new-m' })
+  // The effective creation options carry the same route, so the Host has no
+  // reason to fall back to anything recorded.
+  assert.equal(kit.createdOptions.at(-1).provider, 'new-p')
+  assert.equal(kit.createdOptions.at(-1).model, 'new-m')
+
+  await kit.runtime.sendTurn(handle, { text: '# Task\n续跑' })
+  assert.equal(kit.selections.length, 1, 'the resumed route is not re-selected every turn')
+  kit.runtime.close()
+})
+
+test('hot model: dispose drops the actor from the live listing', async () => {
+  const kit = fixture()
+  const handle = await kit.runtime.createActor({ sessionId: 'sess-gone', name: '离' })
+  assert.deepEqual(kit.runtime.listActors().map((actor) => actor.sessionId), ['sess-gone'])
+  await kit.runtime.dispose(handle)
+  assert.deepEqual(kit.runtime.listActors(), [])
+  assert.equal(kit.runtime.modelOf(handle), undefined)
+  kit.runtime.close()
+})
+
+test('hot model: setAgentOptions matches the run layer contract', async () => {
+  const kit = fixture({
+    agentOptions: { provider: 'base-p', model: 'base-m', maxTokens: 1024, subagentDepth: 1 },
+  })
+  const first = await kit.runtime.createActor({ sessionId: 'sess-live', name: '活' })
+
+  // The resolved options the run layer passes: the pinned route replaces the
+  // inherited one, the controls survive, and the switch reports itself live.
+  const report = await kit.runtime.setAgentOptions({
+    provider: 'new-p', model: 'new-m', maxTokens: 4096, subagentDepth: 2,
+  })
+  assert.equal(report.live, true)
+  assert.deepEqual(report.applied, ['sess-live'])
+  assert.equal(kit.runtime.modelOf(first), 'new-p/new-m')
+  assert.equal(kit.createdOptions.at(-1).maxTokens, 1024, 'existing actors keep their creation options')
+
+  const second = await kit.runtime.createActor({ sessionId: 'sess-after', name: '后' })
+  assert.equal(kit.createdOptions.at(-1).provider, 'new-p')
+  assert.equal(kit.createdOptions.at(-1).maxTokens, 4096)
+  assert.equal(kit.runtime.modelOf(second), 'new-p/new-m')
+  kit.runtime.close()
+})
+
+test('hot model: setAgentOptions follows the parent when it is given no route', async () => {
+  const parentSelection = { current: { provider: 'pp', model: 'pm' } }
+  const kit = fixture({
+    parentAgent: parentWith(parentSelection),
+    agentOptions: { provider: 'old-p', model: 'old-m', maxTokens: 1024 },
+  })
+  const handle = await kit.runtime.createActor({ sessionId: 'sess-session', name: '跟' })
+  assert.equal(kit.runtime.modelOf(handle), 'old-p/old-m')
+
+  // A session-mode plan resolves to the parent's current options; an empty bag
+  // must mean "follow", not "keep the stale route".
+  parentSelection.current = { provider: 'pp2', model: 'pm2' }
+  const report = kit.runtime.setAgentOptions({})
+  assert.equal(report.mode, 'session')
+  assert.equal(report.live, true)
+  assert.deepEqual(kit.selections.at(-1), { provider: 'pp2', model: 'pm2' })
+  assert.equal(kit.runtime.modelOf(handle), 'pp2/pm2')
+
+  parentSelection.current = { provider: 'pp3', model: 'pm3' }
+  const later = await kit.runtime.createActor({ sessionId: 'sess-session-2', name: '跟2' })
+  assert.equal(kit.createdOptions.at(-1).provider, 'pp3')
+  assert.equal(kit.createdOptions.at(-1).model, 'pm3')
+  assert.equal(kit.runtime.modelOf(later), 'pp3/pm3')
+  kit.runtime.close()
+})
+
+test('hot model: setAgentOptions reports live=false on an old Host with live actors', async () => {
+  const kit = fixture({ withModelApi: false })
+  const empty = kit.runtime.setAgentOptions({ provider: 'p', model: 'm' })
+  // No live actor: the policy is in force for the next actor, so it is live.
+  assert.equal(empty.live, true)
+
+  await kit.runtime.createActor({ sessionId: 'sess-unsupported', name: '旧' })
+  kit.runtime.setAgentOptions({ provider: 'base-p', model: 'base-m' })
+  const report = kit.runtime.setAgentOptions({ provider: 'new-p', model: 'new-m' })
+  assert.equal(report.live, false)
+  assert.deepEqual(report.unsupported, ['sess-unsupported'])
+  assert.match(report.reason, /agent\.model/)
+  assert.throws(() => kit.runtime.setAgentOptions('provider/model'), TypeError)
+  kit.runtime.close()
 })

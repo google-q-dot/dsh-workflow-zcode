@@ -54,6 +54,9 @@ export const inject = {
   workingDirectory: { required: false },
   connection: { required: false },
   userQuestions: { required: false },
+  // Used only to offer the Host's real model catalog on the confirmation card;
+  // the plugin still runs without it (manual `provider/model` remains).
+  llm: { required: false },
 }
 
 const DEFAULTS = {
@@ -146,12 +149,8 @@ export function apply(ctx, config = {}) {
   ctx.effect?.(() => () => {
     // Abort first: a controller that is still driving a child would keep
     // writing into a journal we are about to close.
-    for (const controller of activeRuns.values()) {
-      try {
-        controller.abort('the host unloaded the workflow plugin')
-      } catch {
-        // already settled
-      }
+    for (const handle of activeRuns.values()) {
+      abortLiveRun(handle, 'the host unloaded the workflow plugin')
     }
     try {
       journal.close()
@@ -160,13 +159,27 @@ export function apply(ctx, config = {}) {
     }
   }, 'dsh-workflow-zcode: journal')
 
-  /** runId → controller, so a session stop can cancel exactly its own runs. */
+  /** runId → live handle. A handle always carries `controller` plus optional
+   * hot-update methods (`setMaxConcurrency`, `setAgentOptions`). A bare
+   * AbortController is accepted for older callers and tests. */
   const activeRuns = new Map()
   /** parentSessionId → Set<runId>, for `workspace/session-stop`. */
   const runsBySession = new Map()
 
-  const trackRun = (runId, parentSessionId, controller) => {
-    activeRuns.set(runId, controller)
+  const controllerOf = (handle) => handle?.controller ?? handle
+  const abortLiveRun = (handle, reason) => {
+    const controller = controllerOf(handle)
+    if (typeof controller?.abort !== 'function') return false
+    try {
+      controller.abort(reason)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  const trackRun = (runId, parentSessionId, handle) => {
+    activeRuns.set(runId, handle)
     if (parentSessionId !== undefined) {
       let set = runsBySession.get(parentSessionId)
       if (set === undefined) {
@@ -193,14 +206,8 @@ export function apply(ctx, config = {}) {
     const set = runsBySession.get(sessionId)
     if (set === undefined) return
     for (const runId of [...set]) {
-      const controller = activeRuns.get(runId)
-      if (controller !== undefined) {
-        try {
-          controller.abort('the owning session was stopped')
-        } catch {
-          // already settled
-        }
-      }
+      const handle = activeRuns.get(runId)
+      if (handle !== undefined) abortLiveRun(handle, 'the owning session was stopped')
     }
   })
 
@@ -230,7 +237,7 @@ export function apply(ctx, config = {}) {
     launcher: {
       resume: (runId, overrides) => startResumeFromUi({ ctx, settings, journal, tracking, runId, overrides }),
     },
-    configure: (runId, overrides) => updateRunSettingsOnly({ journal, runId, overrides }),
+    configure: (runId, overrides) => updateRunSettingsOnly({ ctx, journal, tracking, runId, overrides }),
     sessionPolicy: {
       get: (sessionId) => journal.isSessionAutoApproved(sessionId),
       set: (sessionId, enabled) => journal.setSessionAutoApprove(sessionId, enabled),
@@ -430,12 +437,26 @@ async function resumeWorkflowTool(ctx, settings, journal, tracking, args, exec) 
   })
   if (confirmation.approved !== true) return confirmation.result
 
-  let effectivePlan = run.plan
-  if (mergedOverrides !== undefined && mergedOverrides.changes.length > 0) {
-    effectivePlan = mergedOverrides.plan
+  let effectivePlan = mergedOverrides?.changes?.length > 0 ? mergedOverrides.plan : run.plan
+  let planChanges = mergedOverrides?.changes ?? []
+  const chosenModel = confirmation.subagentModel
+  if (chosenModel !== undefined && modelValue(chosenModel) !== modelValue(effectivePlan.subagentModel)) {
+    const applied = applyPlanSettings(effectivePlan, { subagentModel: modelValue(chosenModel) })
+    effectivePlan = applied.plan
+    // The confirmation choice is the last word on the model field.
+    planChanges = [
+      ...planChanges.filter((change) => change.field !== 'subagentModel'),
+      ...applied.changes,
+    ]
+  }
+  if (planChanges.length > 0) {
     journal.updatePlan(runId, effectivePlan)
     journal.setRunCaps(runId, effectivePlan.maxConcurrency ?? run.capsMaxConcurrency)
-    journal.appendEvent(runId, 'run-configured', { at: Date.now(), origin: 'tool', changes: mergedOverrides.changes })
+    journal.appendEvent(runId, 'run-configured', {
+      at: Date.now(),
+      origin: mergedOverrides?.changes?.length > 0 ? 'tool' : 'confirmation',
+      changes: planChanges,
+    })
   }
 
   const actors = journal.listActors(runId)
@@ -545,19 +566,96 @@ async function startResumeFromUi({ ctx, settings, journal, tracking, runId, over
 }
 
 /**
+ * The live Agent for a run's parent session, when the Host still has it.
+ * A UI-launched run may outlive the Agent object, so a minimal `{ id }`
+ * identity is the fallback the rest of the engine already understands.
+ */
+function parentAgentFor(ctx, sessionId) {
+  try {
+    const agents = ctx?.get?.('agents') ?? ctx?.agents
+    return agents?.get?.(sessionId) ?? { id: sessionId }
+  } catch {
+    return { id: sessionId }
+  }
+}
+
+/**
+ * Push one plan's settings into a live run.
+ *
+ * The pool's semaphore can change immediately; a model switch goes through the
+ * runtime, which updates existing children and if possible their next turn.
+ * Returns the effective `live` flag plus the runtime's own report, so callers
+ * can say `live: false` and WHY instead of claiming a hot update that never
+ * happened.
+ */
+async function applyLiveSettings({ ctx, run, plan, changes, handle }) {
+  if (handle === undefined || handle === null) {
+    return {
+      live: false,
+      report: {
+        live: false,
+        reason: 'this process holds no live handle for the run (it may have been started by another process); settings were persisted for the next attempt',
+      },
+    }
+  }
+  let live = false
+  let requested = 0
+  let applied = 0
+  let report
+  if (changes.some((change) => change.field === 'maxConcurrency')) {
+    requested += 1
+    if (typeof handle.setMaxConcurrency === 'function') {
+      handle.setMaxConcurrency(plan.maxConcurrency)
+      applied += 1
+    }
+  }
+  if (changes.some((change) => change.field === 'subagentModel')) {
+    requested += 1
+    let result
+    let invoked = false
+    if (plan.subagentModel?.mode === 'session' && typeof handle.setSubagentModel === 'function') {
+      // "Follow the session model" is a live policy, not a snapshot: each later
+      // turn re-reads the parent's current route instead of keeping the route
+      // the parent had when Apply was clicked.
+      invoked = true
+      result = await handle.setSubagentModel('session')
+    } else if (typeof handle.setAgentOptions === 'function') {
+      invoked = true
+      result = await handle.setAgentOptions(resolveRunAgentOptions(plan, parentAgentFor(ctx, run.parentSessionId)))
+    }
+    if (result !== undefined) {
+      report = result
+      // A runtime on an older Host can persist the plan yet be unable to switch
+      // an agent that is already alive; it reports that instead of pretending.
+      if (result?.live !== false) applied += 1
+    } else if (invoked) {
+      // A handle that returns nothing still accepted the call (older callers).
+      applied += 1
+    }
+  }
+  live = requested > 0 && applied === requested
+  if (!live && report === undefined) {
+    report = { live: false, reason: 'this live run has no handle for the requested setting' }
+  }
+  return { live, report }
+}
+
+/**
  * Update a settled run's plan/caps without starting it.
+ *
+ * A `pending` or `running` run is updated IN PLACE: the journal changes, and
+ * the execution's live handle applies the concurrency window / model route to
+ * the work that is already happening. It is never stopped, replayed, or given
+ * a new run id.
  *
  * This is the service counterpart of `configureRunFromUi`: the MCP caller asked
  * for a configuration change, not for a new turn, so `resumeRun` is a separate
- * action. Completed runs are rejected by the service because rewriting their
- * plan would mix two attempts.
+ * action. Completed runs are rejected because rewriting their plan would mix
+ * two attempts.
  */
-function updateRunSettingsOnly({ journal, runId, overrides = {} }) {
+async function updateRunSettingsOnly({ ctx, journal, tracking, runId, overrides = {} }) {
   const run = journal.getRun(runId)
   if (run === undefined) throw new WorkflowServiceError('WORKFLOW_RUN_NOT_FOUND', `no run \`${runId}\` in this journal`)
-  if (run.status === 'running' || run.status === 'pending') {
-    throw new WorkflowServiceError('WORKFLOW_BAD_STATE', `run \`${runId}\` is ${run.status}; stop it before changing settings`)
-  }
   if (run.status === 'completed') {
     throw new WorkflowServiceError('WORKFLOW_BAD_STATE', `run \`${runId}\` completed; start a new workflow instead of rewriting it`)
   }
@@ -565,13 +663,32 @@ function updateRunSettingsOnly({ journal, runId, overrides = {} }) {
     throw new WorkflowServiceError('WORKFLOW_BAD_STATE', `run \`${runId}\` has no stored plan and cannot be configured`)
   }
   const { plan, changes } = applyPlanSettings(run.plan, overrides)
-  if (changes.length > 0) {
-    journal.updatePlan(runId, plan)
-    journal.setRunCaps(runId, plan.maxConcurrency ?? run.capsMaxConcurrency)
-    journal.appendEvent(runId, 'run-configured', { at: Date.now(), origin: 'mcp', changes })
+  if (changes.length === 0) {
+    return {
+      changed: false,
+      live: false,
+      changes: [],
+      maxConcurrency: plan.maxConcurrency ?? run.capsMaxConcurrency,
+      subagentModel: plan.subagentModel?.label ?? null,
+    }
   }
+  journal.updatePlan(runId, plan)
+  journal.setRunCaps(runId, plan.maxConcurrency ?? run.capsMaxConcurrency)
+  journal.appendEvent(runId, 'run-configured', { at: Date.now(), origin: 'mcp', changes })
+  const isLive = run.status === RUN_STATUS.running || run.status === RUN_STATUS.pending
+  const applied = isLive
+    ? await applyLiveSettings({
+      ctx,
+      run,
+      plan,
+      changes,
+      handle: tracking?.activeRuns?.get(runId),
+    })
+    : { live: false, report: undefined }
   return {
-    changed: changes.length > 0,
+    changed: true,
+    live: applied.live,
+    ...(applied.report === undefined ? {} : { liveReport: applied.report }),
     changes,
     maxConcurrency: plan.maxConcurrency ?? run.capsMaxConcurrency,
     subagentModel: plan.subagentModel?.label ?? null,
@@ -579,20 +696,51 @@ function updateRunSettingsOnly({ journal, runId, overrides = {} }) {
 }
 
 /**
- * Apply settings from the UI, then continue the work: resume a settled failed
- * run, or relaunch a completed one as a successor (`resumedFrom` lineage).
+ * Apply settings from the UI.
+ *
+ * Live runs are reconfigured in place. A settled failed/cancelled run resumes
+ * with the new plan; a completed run becomes a successor (`resumedFrom`).
  */
 async function configureRunFromUi({ ctx, settings, journal, tracking, runId, overrides = {} }) {
   const run = journal.getRun(runId)
   if (run === undefined) throw new Error(`no run \`${runId}\` in this journal`)
-  if (run.status === 'running' || run.status === 'pending') {
-    throw new Error(`run \`${runId}\` is ${run.status}; stop it before changing settings`)
-  }
   if (run.plan === undefined || run.plan === null || typeof run.plan.source !== 'string') {
     throw new Error(`run \`${runId}\` has no stored plan and cannot be configured`)
   }
   const { plan, changes } = applyPlanSettings(run.plan, overrides)
-  if (changes.length === 0) return { runId, changed: false, changes: [] }
+  if (changes.length === 0) {
+    return {
+      runId,
+      live: false,
+      changed: false,
+      changes: [],
+      maxConcurrency: plan.maxConcurrency ?? run.capsMaxConcurrency,
+      subagentModel: plan.subagentModel?.label ?? null,
+    }
+  }
+
+  if (run.status === RUN_STATUS.running || run.status === RUN_STATUS.pending) {
+    // Hot update: the same run keeps going. No stop, no replay, no new run id.
+    journal.updatePlan(runId, plan)
+    journal.setRunCaps(runId, plan.maxConcurrency ?? run.capsMaxConcurrency)
+    journal.appendEvent(runId, 'run-configured', { at: Date.now(), origin: 'ui', changes })
+    const applied = await applyLiveSettings({
+      ctx,
+      run,
+      plan,
+      changes,
+      handle: tracking?.activeRuns?.get(runId),
+    })
+    return {
+      runId,
+      live: applied.live,
+      ...(applied.report === undefined ? {} : { liveReport: applied.report }),
+      changed: true,
+      changes,
+      maxConcurrency: plan.maxConcurrency ?? run.capsMaxConcurrency,
+      subagentModel: plan.subagentModel?.label ?? null,
+    }
+  }
 
   if (run.status === 'failed' || run.status === 'cancelled') {
     // Resuming the same run: the settings belong to it.
@@ -762,6 +910,7 @@ async function runWorkflowTool(ctx, settings, journal, tracking, args, exec) {
     source: body,
   })
   if (confirmation.approved !== true) return confirmation.result
+  const chosenModel = confirmation.subagentModel ?? subagentModel
 
   const plan = {
     // Everything a later resume needs, stored once so it never depends on the
@@ -781,7 +930,7 @@ async function runWorkflowTool(ctx, settings, journal, tracking, args, exec) {
     // and model unless the caller overrides them explicitly.
     maxConcurrency,
     maxTotalAgents: maxAgentsFor(settings, resolvedArgs),
-    subagentModel,
+    subagentModel: chosenModel,
     // The parent's resolved route at creation time. A desktop UI resume has no
     // live model turn, so this is what keeps `session` mode usable when the
     // parent lookup falls back to `{ id }`.
@@ -887,11 +1036,155 @@ function resolveSubagentModel(value) {
 }
 
 const CONFIRM_QUESTION_ID = 'workflow_execution_confirm'
+const CONFIRM_MODEL_QUESTION_ID = 'workflow_subagent_model'
 const CONFIRM_OPTIONS = Object.freeze({
   once: '允许这一次工作流执行',
   session: '允许这个 Session 的所有工作流自动执行',
   reject: '拒绝执行',
 })
+const MODEL_FOLLOW_VALUE = 'session'
+
+/** One `provider/model` value for a resolved subagent-model setting. */
+function modelValue(model) {
+  if (model?.mode !== 'fixed') return MODEL_FOLLOW_VALUE
+  if (typeof model.provider !== 'string' || model.provider === '') return MODEL_FOLLOW_VALUE
+  if (typeof model.model !== 'string' || model.model === '') return MODEL_FOLLOW_VALUE
+  return `${model.provider}/${model.model}`
+}
+
+/**
+ * The models the Host currently routes, in `provider/model` form.
+ *
+ * `ctx.llm` is the routing authority: `listProviders()` names registered
+ * adapters and `listModels(provider)` asks each adapter for its catalog. Both
+ * are best-effort here — one failing or slow provider must not block the
+ * confirmation card, and a composition without `llm` simply offers the
+ * current setting plus manual entry.
+ */
+async function readAvailableModels(ctx, { timeoutMs = 2_500 } = {}) {
+  const llm = ctx?.get?.('llm') ?? ctx?.llm
+  if (typeof llm?.listProviders !== 'function' || typeof llm?.listModels !== 'function') return []
+  const within = (promise) => new Promise((resolve) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      settled = true
+      resolve(undefined)
+    }, timeoutMs)
+    timer.unref?.()
+    Promise.resolve(promise).then(
+      (value) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(value)
+      },
+      () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(undefined)
+      },
+    )
+  })
+  let providers
+  try {
+    providers = await within(llm.listProviders())
+  } catch {
+    return []
+  }
+  if (!Array.isArray(providers)) return []
+  // Ask every provider concurrently: one slow adapter must not add its
+  // timeout to the next provider's.
+  const perProvider = await Promise.all(providers.map(async (provider) => {
+    const providerId = typeof provider === 'string' ? provider : provider?.id
+    if (typeof providerId !== 'string' || providerId === '') return []
+    let catalog
+    try {
+      catalog = await within(llm.listModels(providerId))
+    } catch {
+      return []
+    }
+    const rows = []
+    for (const model of Array.isArray(catalog) ? catalog : []) {
+      const modelId = typeof model?.id === 'string' ? model.id : ''
+      if (modelId === '') continue
+      rows.push({
+        value: `${providerId}/${modelId}`,
+        label: `${provider?.name === undefined ? providerId : `${provider.name} / `}${model?.name ?? modelId}`,
+      })
+    }
+    return rows
+  }))
+  const models = []
+  const seen = new Set()
+  for (const row of perProvider.flat()) {
+    if (seen.has(row.value)) continue
+    seen.add(row.value)
+    models.push(row)
+  }
+  return models
+}
+
+/**
+ * Build the model question and the label→value table for its answer.
+ *
+ * The first option keeps the CURRENT resolved setting so an answer that only
+ * touches question 1 never changes the model. A label is the wire format the
+ * question UI returns, so every label maps to exactly one `provider/model`.
+ */
+function buildModelQuestion({ resolved, catalog }) {
+  const options = []
+  const byLabel = new Map()
+  const push = (value, label) => {
+    if (byLabel.has(label)) return
+    byLabel.set(label, value)
+    options.push({ value, label })
+  }
+  const currentValue = modelValue(resolved)
+  const currentLabel = currentValue === MODEL_FOLLOW_VALUE
+    ? '保留当前设置：跟随会话模型（推荐）'
+    : `保留当前设置：${currentValue}（推荐）`
+  push(currentValue, currentLabel)
+  if (currentValue !== MODEL_FOLLOW_VALUE) {
+    push(MODEL_FOLLOW_VALUE, '跟随会话模型（session）')
+  }
+  for (const model of catalog) {
+    if (model.value === currentValue) continue
+    // The selected LABEL is the answer key, so two providers that show the
+    // same display name must not collapse into one answer: disambiguate with
+    // the wire value only when that actually happens.
+    const label = byLabel.has(model.label) ? `${model.label}（${model.value}）` : model.label
+    push(model.value, label)
+  }
+  return { options, byLabel }
+}
+
+/**
+ * Read the model answer. A missing second answer is backward compatible with
+ * older callers and returns the current setting unchanged.
+ */
+function readModelChoice(answer, { resolved, byLabel }) {
+  if (answer === undefined) return { model: resolved }
+  const custom = typeof answer?.custom === 'string' ? answer.custom.trim() : ''
+  if (custom !== '') {
+    const model = resolveSubagentModel(custom)
+    if (model.mode === 'invalid') {
+      return {
+        error: `子代理模型无效：${model.message}。请选择列表中的模型，或输入 provider/model。`,
+      }
+    }
+    return { model }
+  }
+  const selected = Array.isArray(answer?.selected) && answer.selected.length > 0 ? answer.selected[0] : undefined
+  if (selected === undefined) return { model: resolved }
+  const value = byLabel.get(selected)
+  if (value === undefined) {
+    return { error: `无法识别所选子代理模型「${selected}」，请重新选择或输入 provider/model。` }
+  }
+  const model = resolveSubagentModel(value)
+  if (model.mode === 'invalid') return { error: `子代理模型无效：${model.message}` }
+  return { model }
+}
 
 function resolveConfirmExecution(value) {
   if (value === false || value === 'never' || value === 'off') return 'never'
@@ -1045,7 +1338,10 @@ async function confirmWorkflowExecution({
   })
 
   let response
+  let modelQuestion
   try {
+    const catalog = await readAvailableModels(ctx)
+    modelQuestion = buildModelQuestion({ resolved: subagentModel, catalog })
     response = await userQuestions.ask({
       agent: parentAgent,
       ...(exec?.signal === undefined ? {} : { signal: exec.signal }),
@@ -1061,6 +1357,17 @@ async function confirmWorkflowExecution({
             { label: CONFIRM_OPTIONS.session, description: '批准本次并开启当前会话自动执行，后续不再询问' },
             { label: CONFIRM_OPTIONS.reject, description: '不执行此工作流，等待你的下一步指令' },
           ],
+        },
+        {
+          id: CONFIRM_MODEL_QUESTION_ID,
+          header: '子代理模型',
+          question: '选择本次运行使用的子代理模型。列表中没有目标模型时，可在此问题的输入框直接填写 provider/model：',
+          detail: '该设置只影响本次运行（续跑会沿用存储的计划）；问题 1 的输入框仍是修改意见。',
+          multiSelect: false,
+          options: modelQuestion.options.map((option) => ({
+            label: option.label,
+            description: option.value === MODEL_FOLLOW_VALUE ? '每个子代理跟随调用它的会话当前模型' : '本次工作流创建的子代理使用该路由',
+          })),
         },
       ],
     })
@@ -1107,13 +1414,35 @@ async function confirmWorkflowExecution({
   }
 
   const choice = Array.isArray(answer?.selected) ? answer.selected[0] : undefined
-  if (choice === CONFIRM_OPTIONS.once) return { approved: true, scope: 'once' }
+  if (choice === CONFIRM_OPTIONS.reject) return declined({ decision: 'rejected' })
+  if (choice !== CONFIRM_OPTIONS.once && choice !== CONFIRM_OPTIONS.session) {
+    return declined({ decision: 'skipped' })
+  }
+
+  // The model answer is validated BEFORE the caller allocates a run id or
+  // touches the journal, so an invalid route is a zero-side-effect failure.
+  const modelAnswer = response?.answers?.find((entry) => entry?.id === CONFIRM_MODEL_QUESTION_ID)
+  const modelResult = readModelChoice(modelAnswer, {
+    resolved: subagentModel,
+    byLabel: modelQuestion?.byLabel ?? new Map(),
+  })
+  if (modelResult.error !== undefined) {
+    return {
+      approved: false,
+      result: {
+        workflowId,
+        ...(runId === undefined ? {} : { runId }),
+        executed: false,
+        error: { code: 'invalid_subagent_model', message: modelResult.error },
+      },
+    }
+  }
+
   if (choice === CONFIRM_OPTIONS.session) {
     journal?.setSessionAutoApprove?.(parentAgent?.id, true)
-    return { approved: true, scope: 'session' }
+    return { approved: true, scope: 'session', subagentModel: modelResult.model }
   }
-  if (choice === CONFIRM_OPTIONS.reject) return declined({ decision: 'rejected' })
-  return declined({ decision: 'skipped' })
+  return { approved: true, scope: 'once', subagentModel: modelResult.model }
 }
 
 /**
@@ -1203,7 +1532,62 @@ async function executeCompiledRun({
     usageSink,
   })
 
-  tracking.trackRun(runId, parentAgent.id, controller)
+  // The registration is the live surface a UI `configure` reaches. It is
+  // installed before the child starts so an early change cannot hit a
+  // half-created run; the concurrency setter is deferred until the pool
+  // exists, and a model switch is safe immediately because the runtime does.
+  let actors
+  let pendingMaxConcurrency
+  const live = { controller }
+
+  /** Record each actor's ACTUAL route (a switch may still be pending). */
+  const syncActorModels = () => {
+    if (actors === undefined) return
+    try {
+      const prior = new Map((journal.listActors?.(runId) ?? []).map((actor) => [
+        `${actor.siteId}@${actor.ordinal}`,
+        actor,
+      ]))
+      for (const actor of actors.list()) {
+        const previous = prior.get(`${actor.siteId}@${actor.ordinal}`)
+        journal.putActor({
+          runId,
+          siteId: actor.siteId,
+          ordinal: actor.ordinal,
+          name: actor.name,
+          persona: actor.persona,
+          resolvedModel: actor.model ?? null,
+          sessionId: actor.sessionId ?? null,
+          tokens: Number(previous?.tokens ?? 0),
+        })
+      }
+    } catch {
+      // an unwritable actor row must not undo a successful route switch
+    }
+  }
+
+  live.setMaxConcurrency = (next) => {
+    pendingMaxConcurrency = next
+    return actors === undefined ? next : actors.setMaxConcurrency(next)
+  }
+  live.setSubagentModel = async (value) => {
+    if (typeof agentRuntime.setSubagentModel !== 'function') {
+      return { live: false, reason: 'this Host build cannot switch a live subagent model' }
+    }
+    const result = await agentRuntime.setSubagentModel(value)
+    syncActorModels()
+    return result
+  }
+  live.setAgentOptions = async (next) => {
+    if (typeof agentRuntime.setAgentOptions !== 'function') {
+      return { live: false, reason: 'this Host build cannot switch a live subagent model' }
+    }
+    const result = await agentRuntime.setAgentOptions(next)
+    syncActorModels()
+    return result
+  }
+
+  tracking.trackRun(runId, parentAgent.id, live)
 
   let child
   try {
@@ -1233,7 +1617,7 @@ async function executeCompiledRun({
     }),
   })
 
-  const actors = createActorPool({
+  actors = createActorPool({
     runId,
     cwd: directory,
     maxTotalAgents,
@@ -1246,6 +1630,8 @@ async function executeCompiledRun({
     // resume was invisible in the journal and on the panel.
     onEvent: journalEventSink(journal, runId),
   })
+  // A configure that arrived while the pool was being built is not lost.
+  if (pendingMaxConcurrency !== undefined) actors.setMaxConcurrency(pendingMaxConcurrency)
 
   // Declarations are a fallback only: the pool prefers identity reported by the
   // child, which is what a computed name or a loop-created actor actually has.
@@ -1390,8 +1776,8 @@ function registerRunRoutes(ctx, store, { activeRuns, launcher, sessionPolicy } =
           if (runId === '') {
             return json({ ok: false, error: { code: 'bad-request', message: 'a runId is required' } })
           }
-          const controller = activeRuns?.get(runId)
-          if (controller === undefined) {
+          const live = activeRuns?.get(runId)
+          if (live === undefined) {
             // Not in the live map: either it never started here, or it settled
             // already. Say which without pretending the call worked.
             const run = store.readRun === undefined ? undefined : await store.readRun(runId).catch(() => undefined)
@@ -1404,6 +1790,10 @@ function registerRunRoutes(ctx, store, { activeRuns, launcher, sessionPolicy } =
                   : `run \`${runId}\` is ${run.status}; only a running or pending run can be stopped`,
               },
             })
+          }
+          const controller = live?.controller ?? live
+          if (typeof controller?.abort !== 'function') {
+            return json({ ok: false, error: { code: 'not-running', message: `run \`${runId}\` has no live controller` } })
           }
           controller.abort('cancelled by user')
           return json({ ok: true, value: { cancelled: true, runId } })
@@ -1791,7 +2181,7 @@ export {
   // functions of (store, activeRuns), so they can be exercised without a Host.
   registerRunRoutes,
   // Exported for the launch-path tests: these validate before spending a model call.
-  startResumeFromUi, configureRunFromUi, resolveMaxConcurrency, resolveSubagentModel,
+  startResumeFromUi, configureRunFromUi, updateRunSettingsOnly, resolveMaxConcurrency, resolveSubagentModel,
   // Exported for the cross-plugin confirmation test: the bridge answers this
   // exact `userQuestions.ask` call through dsh_respond_interaction.
   confirmWorkflowExecution,

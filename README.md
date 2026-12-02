@@ -15,7 +15,7 @@ A DeepSeek Harness (DSH) plugin that runs **ZCode `.dwf.ts` dynamic workflows**:
 - **Sandboxed execution.** The workflow body runs in a separate child process with a `node:vm` scope. Workspace helpers (`world.run`, `files.*`, `git.*`) are read-oriented and go through the host's subprocess/sandbox services; the plugin does not spawn a shell on its own.
 - **Durable journal.** Runs, actors, nodes, artifacts and events are stored in SQLite at `~/.dsh/zcode-workflow/runs.db` (configurable). A failed or cancelled run can be resumed: completed nodes replay from the journal without another model call, and recorded subagent sessions are reattached.
 - **Real concurrency control.** `maxConcurrency` caps simultaneous subagent turns (default 13); `maxTotalAgents` caps the lifetime number of subagents (default 200). Both are per run and can be changed from the panel.
-- **Pre-execution confirmation gate.** When `confirmExecution` is `'ask'` (default) and the Host exposes `userQuestions`, compiling/resuming a workflow previews phases, actors, commands and source before asking to: allow once, allow all workflows in the current session, decline, or submit revision feedback (persisted per session in SQLite and revocable from the sidebar panel).
+- **Pre-execution confirmation gate.** When `confirmExecution` is `'ask'` (default) and the Host exposes `userQuestions`, compiling/resuming a workflow previews phases, actors, commands and source before asking to: allow once, allow all workflows in the current session, decline, or submit revision feedback (persisted per session in SQLite and revocable from the sidebar panel). A second question selects the subagent model for this run: the current setting, follow-the-session, a route from the Host's model catalog, or a typed `provider/model`. An invalid route or a declined/revised answer leaves the journal untouched.
 - **Optional subagent model.** `subagentModel` follows the calling session by default, or pins a `provider/model`.
 - **Bulk cleanup of finished runs (0.2.4).** `pruneRuns` reclaims old finished runs — journal rows and artifact snapshots — while never touching a run that is still live. It reports by default and deletes only when asked.
 
@@ -44,7 +44,7 @@ The plugin registers a Cordis service named **`zcodeWorkflow`** (`version` 0.2.4
 | `progress({ sessionId, limit? })` | Compact active runs for `dsh_wait_session` / `dsh_get_session` summaries. |
 | `cancelRun({ runId, sessionId })` | Abort exactly one live run; the parent session is untouched. |
 | `resumeRun({ runId, sessionId, allowRehydrate?, maxConcurrency?, subagentModel? })` | Resume a failed/cancelled run (reuses journal nodes and actor sessions). |
-| `configureRun({ runId, sessionId, maxConcurrency?, subagentModel? })` | Update plan/caps only. **Never starts a run.** Completed runs are immutable. |
+| `configureRun({ runId, sessionId, maxConcurrency?, subagentModel? })` | Update plan/caps. **Never starts, stops, or replays a run.** A pending/running run is updated in place and its live handle applies the new window/model; completed runs are immutable. |
 | `deleteRun({ runId, sessionId })` | Remove one settled run and its journal rows. |
 | `pruneRuns({ dryRun?, olderThanMs?, statuses?, maxDelete?, sessionId? })` | Bulk-remove old finished runs (journal rows + artifact snapshots). See below. |
 | `getSessionPolicy({ sessionId })` / `setSessionPolicy({ sessionId, autoApprove })` | Read/write the workflow auto-execution policy. |
@@ -86,7 +86,7 @@ Safety rules, in order of importance:
 The plugin registers a right-column **Workflow** tab and a sidebar entry. The panel shows the live run trace: phases and nodes, subagent roster, token usage, artifacts, and run lineage. It supports:
 
 - session / working-directory / all scope filtering (session scope by default);
-- `⚙ 配置` to change `maxConcurrency` and the subagent model;
+- `⚙ 配置` to change `maxConcurrency` and the subagent model — a live run is reconfigured in place (same run id; running turns finish normally, queued turns use the new window);
 - `↻ 续跑` for failed or cancelled runs;
 - `■ 停止运行` for a live run;
 - opening a subagent's own transcript (when the host exposes session navigation).
@@ -156,7 +156,7 @@ MIT © qiaozhao
 - **沙箱执行**：工作流正文在独立子进程 + `node:vm` 作用域中运行；`world.run`、`files.*`、`git.*` 等只读/受限能力通过宿主的 subprocess 与 sandbox 服务执行，插件自身不另起 shell。
 - **持久运行日志**：run、actor、node、artifact 与事件写入 SQLite（默认 `~/.dsh/zcode-workflow/runs.db`，可配置）。失败或取消的运行可以续跑：已完成的节点直接从日志回放、不再调用模型，记录过的子代理会话会被重新接上。
 - **真实并发控制**：`maxConcurrency` 限制同时进行的子代理轮次（默认 13）；`maxTotalAgents` 限制整个 run 创建的代理总数（默认 200）。两者都是 per-run 设置，并可在面板中修改。
-- **执行前确认门禁**：默认 `confirmExecution: 'ask'` 且宿主提供 `userQuestions` 服务时，编译/续跑前会先展示阶段、子代理、命令、参数与源码预览，供用户选择「允许这一次」「允许本 Session 自动执行」「拒绝执行」或「填写修改意见退回重写」（会话级自动执行持久化于 SQLite，并可在右侧栏面板一键关闭）。
+- **执行前确认门禁**：默认 `confirmExecution: 'ask'` 且宿主提供 `userQuestions` 服务时，编译/续跑前会先展示阶段、子代理、命令、参数与源码预览，供用户选择「允许这一次」「允许本 Session 自动执行」「拒绝执行」或「填写修改意见退回重写」（会话级自动执行持久化于 SQLite，并可在右侧栏面板一键关闭）。同一张卡片的第二个问题用于选择本次运行的子代理模型：当前设置、跟随会话、宿主机模型目录中的路由，或直接输入 `provider/model`。模型非法或选择拒绝/改写时，journal 不会被改动。
 - **可选子代理模型**：默认跟随发起会话的模型，也可以固定为某个 `provider/model`。
 - **批量清理已结束的运行（0.2.4）**：`pruneRuns` 可回收旧的已结束运行（journal 行与产物快照），且绝不碰还在进行中的运行。默认只报告不删除，需要显式要求才真正执行。
 
@@ -176,7 +176,7 @@ MIT © qiaozhao
 
 ### 服务契约（供其他插件使用）
 
-插件注册 Cordis 服务 **`zcodeWorkflow`**（`version` 0.2.4）。它是可选能力，本插件不依赖任何消费者；右侧栏、journal 与工具在没有消费者时照常工作。其他插件（如 `dsh-mcp-bridge`）通过 `ctx.get('zcodeWorkflow')` 发现它，不 import 本包。方法包括 `listRuns`、`getRun`、`progress`、`cancelRun`、`resumeRun`、`configureRun`（只改配置、绝不启动运行）、`deleteRun`、`pruneRuns`、`getSessionPolicy`/`setSessionPolicy`。控制类方法必须带所属 `sessionId`；跨会话返回 `WORKFLOW_FORBIDDEN`，失败使用稳定的 `WORKFLOW_*` 错误码。插件卸载时服务自动注销。
+插件注册 Cordis 服务 **`zcodeWorkflow`**（`version` 0.2.4）。它是可选能力，本插件不依赖任何消费者；右侧栏、journal 与工具在没有消费者时照常工作。其他插件（如 `dsh-mcp-bridge`）通过 `ctx.get('zcodeWorkflow')` 发现它，不 import 本包。方法包括 `listRuns`、`getRun`、`progress`、`cancelRun`、`resumeRun`、`configureRun`（只改配置，绝不启动/停止/重放运行；运行中的 run 就地热更新）、`deleteRun`、`pruneRuns`、`getSessionPolicy`/`setSessionPolicy`。控制类方法必须带所属 `sessionId`；跨会话返回 `WORKFLOW_FORBIDDEN`，失败使用稳定的 `WORKFLOW_*` 错误码。插件卸载时服务自动注销。
 
 #### `pruneRuns` —— 回收旧的已结束运行（0.2.4）
 
@@ -213,7 +213,7 @@ const { dryRun, matchedCount, deletedCount, skippedActiveCount, runs, freedBytes
 插件会注册右侧栏的 **Workflow** 标签页与侧边栏入口。面板展示实时运行轨迹：阶段与节点、子代理花名册、token 用量、产物以及运行血缘，并支持：
 
 - 「当前会话 / 当前目录 / 全部」作用域筛选（默认锁定当前会话）；
-- `⚙ 配置` 修改 `maxConcurrency` 与子代理模型；
+- `⚙ 配置` 修改 `maxConcurrency` 与子代理模型；运行中的 run 就地热更新（同一个 run id，正在跑的轮次正常结束，排队轮次使用新窗口）；
 - `↻ 续跑` 失败/取消的运行；
 - `■ 停止运行` 正在运行的 run；
 - 在宿主提供会话导航能力时，打开某个子代理自己的对话记录。

@@ -259,8 +259,9 @@ export function createWorkflowControlService({
     /** Abort one live run without touching its parent session. */
     async cancelRun({ runId, sessionId } = {}) {
       const run = scoped(runOrThrow(runId), sessionId)
-      const controller = activeRuns.get(run.id)
-      if (controller === undefined) {
+      const handle = activeRuns.get(run.id)
+      const controller = handle?.controller ?? handle
+      if (typeof controller?.abort !== 'function') {
         throw new WorkflowServiceError('WORKFLOW_NOT_RUNNING', `run \`${run.id}\` is ${run.status}; only a running or pending run can be stopped`)
       }
       controller.abort('cancelled through the workflow service')
@@ -281,14 +282,17 @@ export function createWorkflowControlService({
       return { ...value, runId: value?.runId ?? run.id }
     },
 
-    /** Update plan/caps only. Never starts a run. */
+    /**
+     * Update plan/caps in place. Never starts, stops, or replays a run.
+     *
+     * A pending/running run is configured hot: the journal changes and the
+     * live execution applies the new window/model. A completed run stays
+     * immutable; failed/cancelled runs may be reconfigured before `resumeRun`.
+     */
     async configureRun({ runId, sessionId, maxConcurrency, subagentModel } = {}) {
       const run = scoped(runOrThrow(runId), sessionId)
       if (configure === undefined) {
         throw new WorkflowServiceError('WORKFLOW_UNAVAILABLE', 'configuration is not available in this composition')
-      }
-      if (RUNNING.has(run.status)) {
-        throw new WorkflowServiceError('WORKFLOW_BAD_STATE', `run \`${run.id}\` is ${run.status}; stop it before changing settings`)
       }
       if (run.status === 'completed') {
         throw new WorkflowServiceError('WORKFLOW_BAD_STATE', `run \`${run.id}\` completed; start a new workflow instead of rewriting it`)

@@ -11,7 +11,7 @@
  * | agent   | `ctx.agents`, `ctx.subagents`, session events | persistent session, persona as a system section, structured capture |
  * | exec    | `ctx.sandbox` + `ctx.sandboxPolicy` + `ctx.subprocess` | confine BEFORE spawn; never a shell |
  *
- * Three deliberate deviations from the original plan, each because the API it
+ * Four deliberate deviations from the original plan, each because the API it
  * assumed could not be verified in this build:
  *
  * 1. **No `tools.register(..., { when })`.** The conditional-registration option
@@ -26,6 +26,13 @@
  *    stays as a fallback for a composition that exposes no `followup`.
  * 3. **Replies are read from the session log**, not from a return value: a
  *    `whenIdle()` agent has no "result", only a transcript.
+ * 4. **Runtime model changes use `agent.model.select()`**, the only mutation the
+ *    Agent runtime exposes (`AgentOptions` is captured at creation). A selection
+ *    appended to a session applies from its next step, so a running turn is
+ *    never re-routed mid-step: a busy actor records the pending route and the
+ *    switch is applied when that turn is idle again. Builds without the API are
+ *    reported as unsupported for live actors while new actors still honour the
+ *    new route through their creation options.
  *
  * @module dsh-workflow-zcode/engine/host-adapter
  */
@@ -85,6 +92,80 @@ export function resolveChildAgentOptions(parentAgent, defaults = {}) {
     ...(maxTokens === undefined ? {} : { maxTokens }),
     subagentDepth: (parentOptions.subagentDepth ?? 0) + 1,
   }
+}
+
+/** The provider/model/effort a set of creation options describes. */
+export function selectionOfOptions(options) {
+  if (options === null || options === undefined) return undefined
+  if (typeof options.provider !== 'string' || options.provider === '') return undefined
+  if (typeof options.model !== 'string' || options.model === '') return undefined
+  return {
+    provider: options.provider,
+    model: options.model,
+    ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort }),
+  }
+}
+
+/** `provider/model`, the shape the journal and the panel's actor row use. */
+export function formatSelection(selection) {
+  if (selection === null || selection === undefined) return undefined
+  if (typeof selection.provider !== 'string' || typeof selection.model !== 'string') return undefined
+  return `${selection.provider}/${selection.model}`
+}
+
+function sameSelection(left, right) {
+  if (left === undefined || right === undefined) return left === right
+  return left.provider === right.provider
+    && left.model === right.model
+    && left.reasoningEffort === right.reasoningEffort
+}
+
+/**
+ * Normalise a runtime subagent-model policy.
+ *
+ * Accepted forms mirror the plan's `subagent_model` field so the wiring layer
+ * can pass what it already stores: `"session"`, `"provider/model"`,
+ * `{ mode: 'session' }` or `{ mode: 'fixed', provider, model, reasoningEffort? }`.
+ * Anything else is rejected loudly instead of being ignored.
+ *
+ * @param {unknown} input
+ * @returns {{ mode: 'session' } | { mode: 'fixed', provider: string, model: string, reasoningEffort?: unknown }}
+ */
+export function normalizeModelPolicy(input) {
+  if (typeof input === 'string') {
+    const text = input.trim()
+    if (text === '' || text === 'session') return { mode: 'session' }
+    const slash = text.indexOf('/')
+    if (slash > 0 && slash < text.length - 1) {
+      return { mode: 'fixed', provider: text.slice(0, slash), model: text.slice(slash + 1) }
+    }
+    throw new TypeError(`subagent model policy must be "session" or "provider/model", got "${text}"`)
+  }
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+    throw new TypeError('subagent model policy must be "session", "provider/model", or a policy object')
+  }
+  if (input.mode === 'session') return { mode: 'session' }
+  if (input.mode === 'fixed') {
+    if (typeof input.provider !== 'string' || input.provider === '') {
+      throw new TypeError('a fixed subagent model policy needs a non-empty provider')
+    }
+    if (typeof input.model !== 'string' || input.model === '') {
+      throw new TypeError('a fixed subagent model policy needs a non-empty model')
+    }
+    if (input.reasoningEffort !== undefined && input.reasoningEffort !== null
+      && typeof input.reasoningEffort !== 'string') {
+      throw new TypeError('a fixed subagent model policy reasoningEffort must be a string')
+    }
+    return {
+      mode: 'fixed',
+      provider: input.provider,
+      model: input.model,
+      ...(input.reasoningEffort === undefined || input.reasoningEffort === null
+        ? {}
+        : { reasoningEffort: input.reasoningEffort }),
+    }
+  }
+  throw new TypeError(`unknown subagent model policy mode "${String(input.mode)}"`)
 }
 
 /**
@@ -232,11 +313,213 @@ function parametersSchema(properties, required = []) {
  * @param {object} input.parentAgent the agent that called the tool
  * @param {string} input.cwd
  * @param {object} [input.agentOptions] provider/model pins for children
- * @returns {{ createActor: Function, sendTurn: Function, readReply: Function, dispose: Function }}
+ * @param {string | object} [input.modelPolicy] initial runtime policy: `"session"`,
+ *   `"provider/model"`, or `{ mode: 'session' | 'fixed', ... }`
+ * @returns {{ createActor: Function, resumeActor: Function, sendTurn: Function, readReply: Function,
+ *   dispose: Function, close: Function, setSubagentModel: Function, modelOf: Function,
+ *   listActors: Function, modelPolicy: Function }}
  */
-export function createAgentRuntime({ ctx, agents, subagents, parentAgent, cwd, agentOptions, signal, usageSink }) {
+export function createAgentRuntime({
+  ctx,
+  agents,
+  subagents,
+  parentAgent,
+  cwd,
+  agentOptions,
+  signal,
+  usageSink,
+  /** Optional initial policy: "session"/"provider/model"/policy object. */
+  modelPolicy: initialModelPolicy,
+}) {
   /** childSessionId → { lastText, captured, schema, persona, turnError, tokens } */
   const sessions = new Map()
+  /** childSessionId → live actor record: its Agent, current route, and turn state. */
+  const actors = new Map()
+  /**
+   * Creation options for actors created from now on.
+   *
+   * `setAgentOptions` / `setSubagentModel` replace this so a later actor can
+   * never inherit the route a run started with.
+   */
+  let baseAgentOptions = agentOptions
+  let modelPolicy = initialModelPolicy === undefined
+    ? { mode: 'static' }
+    : normalizeModelPolicy(initialModelPolicy)
+
+  const parentSelection = () => {
+    // `model.current()` reflects a switch that is recorded but not yet used by a
+    // request; the last request header is the fallback for a parent whose model
+    // API is absent (older builds), and the parent's options come last.
+    try {
+      const current = parentAgent?.model?.current?.()
+      if (current !== null && typeof current === 'object'
+        && typeof current.provider === 'string' && typeof current.model === 'string') {
+        return selectionOfOptions(current)
+      }
+    } catch {
+      // fall through to the request header / options
+    }
+    const resolved = resolveChildAgentOptions(parentAgent)
+    return selectionOfOptions(resolved)
+  }
+
+  /** The route the current policy asks for, or undefined for "leave as created". */
+  const desiredSelection = () => {
+    if (modelPolicy.mode === 'fixed') {
+      return {
+        provider: modelPolicy.provider,
+        model: modelPolicy.model,
+        ...(modelPolicy.reasoningEffort === undefined ? {} : { reasoningEffort: modelPolicy.reasoningEffort }),
+      }
+    }
+    if (modelPolicy.mode === 'session') return parentSelection()
+    return undefined
+  }
+
+  /**
+   * The options a NEW actor is created (or resumed) with.
+   *
+   * In fixed mode the pinned route replaces the inherited one and an omitted
+   * effort clears the parent's effort: a different adapter need not accept it.
+   * In session mode the parent's current route is resolved at creation time, so
+   * a hot update can never leave a later actor on the old provider/model.
+   */
+  const effectiveAgentOptions = () => {
+    const desired = desiredSelection()
+    if (desired === undefined) return baseAgentOptions
+    const next = { ...(baseAgentOptions ?? {}), provider: desired.provider, model: desired.model }
+    if (desired.reasoningEffort === undefined) delete next.reasoningEffort
+    else next.reasoningEffort = desired.reasoningEffort
+    return next
+  }
+
+  const currentSelectionOf = (agent) => {
+    try {
+      const current = agent?.model?.current?.()
+      if (current !== null && typeof current === 'object'
+        && typeof current.provider === 'string' && typeof current.model === 'string') {
+        return selectionOfOptions(current)
+      }
+    } catch {
+      // an unreadable model API is treated as "no recorded selection"
+    }
+    return undefined
+  }
+
+  /**
+   * Apply one selection to one live actor without ever disturbing a busy turn.
+   *
+   * @returns whether the actor is now (or already was) on `desired`.
+   */
+  const applySelection = (record, desired, report) => {
+    if (desired === undefined) return false
+    if (sameSelection(record.selection, desired)) {
+      record.pending = undefined
+      report?.unchanged.push(record.sessionId)
+      return true
+    }
+    const agent = record.agent
+    const target = agent?.model
+    if (target === null || typeof target !== 'object' || typeof target.select !== 'function') {
+      // OLD HOST: there is no way to re-route a live session. Do not pretend it
+      // happened; new actors still use the new creation options.
+      record.pending = desired
+      const reason = 'this DSH build has no agent.model API: live subagent sessions cannot switch model, '
+        + 'but new subagents use the new route'
+      if (report !== undefined) {
+        report.unsupported.push(record.sessionId)
+        report.reason ??= reason
+      } else {
+        record.warning ??= reason
+      }
+      return false
+    }
+    if (record.busy === true || agent.status === 'running') {
+      // A selection appended now would apply to the step that is already
+      // streaming. Keep it pending and apply it when the actor is idle again.
+      record.pending = desired
+      report?.deferred.push(record.sessionId)
+      return false
+    }
+    try {
+      target.select.call(target, desired)
+      record.selection = { ...desired }
+      record.pending = undefined
+      report?.applied.push(record.sessionId)
+      return true
+    } catch (error) {
+      record.pending = desired
+      const message = error instanceof Error ? error.message : String(error)
+      if (report !== undefined) report.failed.push({ sessionId: record.sessionId, message })
+      else record.warning = `the model selection could not be recorded: ${message}`
+      return false
+    }
+  }
+
+  /**
+   * Install one policy and reconcile every live actor with it.
+   *
+   * `live` answers "did the live execution actually change", which is what the
+   * caller surfaces: a build without `agent.model` reports `live: false`
+   * instead of a switch that never happened, while "no actors yet" is live
+   * because the policy applies to the next actor.
+   */
+  const applyPolicy = (policy) => {
+    const previous = modelPolicy
+    modelPolicy = policy
+    const report = {
+      mode: policy.mode,
+      ...(policy.mode === 'fixed'
+        ? {
+          provider: policy.provider,
+          model: policy.model,
+          ...(policy.reasoningEffort === undefined ? {} : { reasoningEffort: policy.reasoningEffort }),
+        }
+        : {}),
+      changed: false,
+      policyChanged: JSON.stringify(previous) !== JSON.stringify(policy),
+      live: true,
+      applied: [],
+      unchanged: [],
+      deferred: [],
+      unsupported: [],
+      failed: [],
+    }
+    const desired = desiredSelection()
+    if (policy.mode === 'session' && desired === undefined) {
+      report.reason = 'the parent agent exposes no provider/model, so children keep their current route'
+    }
+    if (desired !== undefined) {
+      for (const record of actors.values()) applySelection(record, desired, report)
+    }
+    report.changed = report.applied.length + report.deferred.length > 0
+    // A live actor left on its old route is a failed hot update; a deferred one
+    // is still "live" (it lands when the turn ends), and an already-correct one
+    // is not a failure either.
+    report.live = actors.size === 0
+      ? true
+      : report.unsupported.length === 0 && report.failed.length === 0
+    return report
+  }
+
+  /** Remember a live actor and reconcile its route with the active policy. */
+  const registerActor = ({ sessionId, name, handle, options }) => {
+    const selection = currentSelectionOf(handle?.agent) ?? selectionOfOptions(options)
+    const record = {
+      sessionId,
+      name: handle?.name ?? name ?? null,
+      handle,
+      agent: handle?.agent,
+      selection,
+      pending: undefined,
+      busy: false,
+      warning: undefined,
+    }
+    actors.set(sessionId, record)
+    const desired = desiredSelection()
+    if (desired !== undefined) applySelection(record, desired, undefined)
+    return record
+  }
   const entryFor = (sessionId) => {
     let entry = sessions.get(sessionId)
     if (entry === undefined) {
@@ -468,10 +751,13 @@ export function createAgentRuntime({ ctx, agents, subagents, parentAgent, cwd, a
         ? persona
         : (persona !== null && typeof persona === 'object' && typeof persona.system === 'string' ? persona.system : '')
 
+      // Resolve the route at CREATION time: a hot update between two actors must
+      // reach the later one, and "session" must follow the parent as it is now.
+      const options = effectiveAgentOptions()
       const handle = await agents.create({
         sessionId,
         meta: { cwd, parentSession: parentAgent.id, origin: 'subagent' },
-        ...(agentOptions === undefined ? {} : { agentOptions }),
+        ...(options === undefined ? {} : { agentOptions: options }),
         async setup(agentCtx, child) {
           // Standing instructions belong to the child's context, installed once.
           // `text` is the field the prompt assembler reads; `interpolate: false`
@@ -496,12 +782,16 @@ export function createAgentRuntime({ ctx, agents, subagents, parentAgent, cwd, a
           registerChildTools(agentCtx, child, sessionId)
         },
       })
-      // `resolved_model` records `provider/model`, the shape the journal and the
-      // origin's column both use; a bare model id would be ambiguous.
-      const resolvedModel = agentOptions?.provider !== undefined && agentOptions?.model !== undefined
-        ? `${agentOptions.provider}/${agentOptions.model}`
-        : agentOptions?.model
-      return { ...handle, sessionId, name: handle?.name ?? name, persona: persona ?? null, model: resolvedModel }
+      // The record's route is the source of truth for `resolved_model`: it is
+      // updated by every runtime switch, so the journal never keeps a stale pin.
+      const record = registerActor({ sessionId, name, handle, options })
+      return {
+        ...handle,
+        sessionId,
+        name: handle?.name ?? name,
+        persona: persona ?? null,
+        model: formatSelection(record.selection),
+      }
     },
 
     /**
@@ -516,10 +806,13 @@ export function createAgentRuntime({ ctx, agents, subagents, parentAgent, cwd, a
       const personaText = typeof persona === 'string'
         ? persona
         : (persona !== null && typeof persona === 'object' && typeof persona.system === 'string' ? persona.system : '')
+      // A recorded `model/selection` outranks creation options in the Host, so
+      // resume must re-assert the policy instead of assuming options won.
+      const options = effectiveAgentOptions()
       try {
         const handle = await agents.resume({
           resumeSessionId: sessionId,
-          ...(agentOptions === undefined ? {} : { agentOptions }),
+          ...(options === undefined ? {} : { agentOptions: options }),
           async setup(agentCtx, child) {
             if (personaText !== '') {
               agentCtx.systemPrompt.section({
@@ -537,10 +830,14 @@ export function createAgentRuntime({ ctx, agents, subagents, parentAgent, cwd, a
             registerChildTools(agentCtx, child, sessionId)
           },
         })
-        const resolvedModel = agentOptions?.provider !== undefined && agentOptions?.model !== undefined
-          ? `${agentOptions.provider}/${agentOptions.model}`
-          : agentOptions?.model
-        return { ...handle, sessionId, name: handle?.name ?? name, persona: persona ?? null, model: resolvedModel }
+        const record = registerActor({ sessionId, name, handle, options })
+        return {
+          ...handle,
+          sessionId,
+          name: handle?.name ?? name,
+          persona: persona ?? null,
+          model: formatSelection(record.selection),
+        }
       } catch (error) {
         const failure = new Error(
           `the actor session ${sessionId} could not be resumed: ${error instanceof Error ? error.message : String(error)}`,
@@ -559,28 +856,51 @@ export function createAgentRuntime({ ctx, agents, subagents, parentAgent, cwd, a
       entry.schema = turn.schema
       const content = [{ type: 'text', text: turn.text }]
       const agent = handle.agent
-      if (agent !== undefined && typeof agent.followup === 'function') {
-        // The live receiver has no durable-continuation requirement: this is the
-        // same inbox the user's own messages enter.
-        agent.followup({
-          id: `wfmsg-${randomUUID()}`,
-          role: 'user',
-          content,
-          source: { kind: 'user' },
-          time: Date.now(),
-        })
-      } else {
-        // No live agent handle: the send itself is the whole operation, and
-        // `whenIdle` would be a call on undefined.
-        await subagents.sendMessage(
-          parentAgent,
-          handle.sessionId,
-          content,
-          signal === undefined ? {} : { signal },
-        )
-        return
+      const record = actors.get(handle.sessionId)
+
+      if (record !== undefined) {
+        // The actor pool serialises asks per actor, so this point is idle: a
+        // route chosen here applies to the turn about to start instead of
+        // re-routing a step that is already streaming.
+        const desired = desiredSelection()
+        if (desired !== undefined) applySelection(record, desired, undefined)
+        record.busy = true
       }
-      await agent.whenIdle()
+
+      try {
+        if (agent !== undefined && typeof agent.followup === 'function') {
+          // The live receiver has no durable-continuation requirement: this is the
+          // same inbox the user's own messages enter.
+          agent.followup({
+            id: `wfmsg-${randomUUID()}`,
+            role: 'user',
+            content,
+            source: { kind: 'user' },
+            time: Date.now(),
+          })
+        } else {
+          // No live agent handle: the send itself is the whole operation, and
+          // `whenIdle` would be a call on undefined.
+          await subagents.sendMessage(
+            parentAgent,
+            handle.sessionId,
+            content,
+            signal === undefined ? {} : { signal },
+          )
+          return
+        }
+        await agent.whenIdle()
+      } finally {
+        if (record !== undefined) {
+          record.busy = false
+          // A switch requested while the turn was in flight lands now that the
+          // actor is idle again, so the next inspection sees the real route.
+          if (record.pending !== undefined) {
+            const desired = desiredSelection()
+            if (desired !== undefined) applySelection(record, desired, undefined)
+          }
+        }
+      }
       if (entry.turnError !== undefined) throw new Error(entry.turnError)
     },
 
@@ -590,8 +910,87 @@ export function createAgentRuntime({ ctx, agents, subagents, parentAgent, cwd, a
       return entry.lastText
     },
 
+    /**
+     * Replace the creation options used from now on and re-route live actors.
+     *
+     * This is the entry point the run layer calls when the user changes the
+     * 子代理模型 setting. `options` is a resolved `AgentOptions` (provider,
+     * model, optional effort/maxTokens): the route is pinned, while an omitted
+     * effort drops the previous one because a different adapter need not accept
+     * it. A non-object or an options bag with no route falls back to following
+     * the parent session.
+     *
+     * Returns `{ live, ...report }`; `live: false` means at least one live
+     * actor could not be switched (an older Host without `agent.model`), so the
+     * caller must not report a successful hot update.
+     *
+     * @param {object | null | undefined} options
+     * @returns {object}
+     */
+    setAgentOptions(options) {
+      if (options !== undefined && options !== null && (typeof options !== 'object' || Array.isArray(options))) {
+        throw new TypeError('setAgentOptions expects an AgentOptions object')
+      }
+      baseAgentOptions = options === null ? undefined : options
+      const candidate = options ?? {}
+      const route = selectionOfOptions(candidate)
+      const policy = route === undefined
+        ? { mode: 'session' }
+        : {
+          mode: 'fixed',
+          provider: route.provider,
+          model: route.model,
+          ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
+        }
+      return applyPolicy(policy)
+    },
+
+    /**
+     * Change the model policy of this run's live subagents.
+     *
+     * Safe to call during a run: a running turn is never cancelled or
+     * re-routed; its actor records the pending route and applies it when idle.
+     * Builds without `agent.model` report live actors as unsupported instead of
+     * claiming a switch that did not happen; actors created afterwards still use
+     * the new route through their creation options.
+     *
+     * @param {string | { mode: 'session' | 'fixed', provider?: string, model?: string, reasoningEffort?: unknown }} policy
+     * @returns {{ live: boolean, mode: string, provider?: string, model?: string, reasoningEffort?: unknown,
+     *   changed: boolean, policyChanged: boolean, applied: string[], unchanged: string[],
+     *   deferred: string[], unsupported: string[], failed: { sessionId: string, message: string }[],
+     *   reason?: string }}
+     */
+    setSubagentModel(policy) {
+      return applyPolicy(normalizeModelPolicy(policy))
+    },
+
+    /** The route one actor is currently on, as `provider/model`. */
+    modelOf(handleOrId) {
+      const sessionId = typeof handleOrId === 'string' ? handleOrId : handleOrId?.sessionId
+      return formatSelection(actors.get(sessionId)?.selection)
+    },
+
+    /** Every live actor of this run, with the route the journal must record. */
+    listActors() {
+      return [...actors.values()].map((record) => ({
+        sessionId: record.sessionId,
+        name: record.name,
+        model: formatSelection(record.selection),
+        pendingModel: formatSelection(record.pending),
+        status: record.agent?.status ?? (record.busy ? 'running' : 'idle'),
+        busy: record.busy === true,
+        ...(record.warning === undefined ? {} : { warning: record.warning }),
+      }))
+    },
+
+    /** The active policy, for a status line that must not guess. */
+    modelPolicy() {
+      return { ...modelPolicy }
+    },
+
     async dispose(handle) {
       sessions.delete(handle.sessionId)
+      actors.delete(handle.sessionId)
       try {
         await handle.dispose()
       } catch {

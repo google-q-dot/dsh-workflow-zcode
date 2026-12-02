@@ -155,11 +155,16 @@ test('configureRun updates settings only and never resumes', async () => {
   journal.close()
 })
 
-test('configureRun rejects a running run and a completed run', async () => {
+test('configureRun updates a running run in place and rejects only completed', async () => {
   const journal = openJournal({ file: ':memory:' })
   const running = seed(journal)
-  const { service } = build({ journal })
-  await assert.rejects(service.configureRun({ runId: running, sessionId: 'sess-1', maxConcurrency: 5 }), (error) => error.code === 'WORKFLOW_BAD_STATE')
+  const { service, configured } = build({ journal })
+  const value = await service.configureRun({ runId: running, sessionId: 'sess-1', maxConcurrency: 5 })
+  assert.equal(value.changed, true)
+  assert.equal(value.resumed, false)
+  assert.deepEqual(configured(), { maxConcurrency: 5 })
+  assert.equal(journal.getRun(running).status, RUN_STATUS.running, 'configure never stops the run')
+
   journal.settleRun(running, { status: RUN_STATUS.completed })
   await assert.rejects(service.configureRun({ runId: running, sessionId: 'sess-1', maxConcurrency: 5 }), (error) => error.code === 'WORKFLOW_BAD_STATE')
   journal.close()

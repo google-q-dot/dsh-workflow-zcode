@@ -59,6 +59,11 @@ window.__ModuleLoader__.load({
       'panel.model': '子代理模型',
       'panel.modelSession': '跟随会话模型',
       'panel.modelUnavailable': '未检测到模型目录服务，仅可使用会话模型。',
+      'panel.modelEmpty': '模型目录里还没有可用的模型，可手动填写 provider/model。',
+      'panel.modelLoadFailed': '模型目录加载失败，可手动填写 provider/model。',
+      'panel.modelManual': '手动指定',
+      'panel.modelManualHint': '留空则使用上面的选择；格式与 subagent_model 相同：provider/model。',
+      'panel.modelInvalid': '请按 provider/model 格式填写（例如 cpa/gpt-6.1）',
       'panel.adjustedAt': '由你调整设置',
       'panel.openSubagent': '查看子代理会话',
       'panel.noSubagentSession': '尚未创建子代理会话',
@@ -1165,26 +1170,128 @@ window.__ModuleLoader__.load({
       return undefined
     }
 
-    /** Available subagent models from the harness model directory, when present. */
-    function readModelOptions(ctx, sessionId) {
-      const options = [{ value: 'session', label: zh['panel.modelSession'] }]
+    /**
+     * The session the configuration dialog belongs to.
+     *
+     * A right-column tab knows its own session; the full-page panel (scope
+     * "all") does not, and there the run's durable parent is the only identity
+     * that can resolve a model directory or authorize the change.
+     */
+    function effectiveSessionId(trace, sessionId) {
+      if (typeof sessionId === 'string' && sessionId !== '') return sessionId
+      const parent = trace?.parentSessionId
+      return typeof parent === 'string' && parent !== '' ? parent : undefined
+    }
+
+    /**
+     * Resolve a session's model directory, or nothing.
+     *
+     * `ctx.modelDirectories.directoryFor()` throws for a session the Client has
+     * not materialized ("resolved no scope"), so this is the containment point:
+     * the caller always gets either a usable directory or undefined.
+     */
+    function resolveModelDirectory(ctx, sessionId) {
+      if (typeof sessionId !== 'string' || sessionId === '') return undefined
       try {
         const directory = ctx?.get?.('modelDirectories')?.directoryFor?.(sessionId)
-        const snapshot = directory?.store?.getSnapshot?.()
-        for (const group of snapshot?.groups ?? []) {
-          for (const model of group?.models ?? []) {
-            const id = model?.id ?? model?.model
-            if (typeof id !== 'string' || id === '') continue
-            options.push({
-              value: `${group.id}/${id}`,
-              label: `${group.name ?? group.id} / ${model.name ?? id}`,
-            })
-          }
-        }
+        return typeof directory?.store?.getSnapshot === 'function' ? directory : undefined
       } catch {
-        // fall through with the session-model option only
+        // unknown session, minimal composition, or the service mid-teardown
+        return undefined
       }
-      return options
+    }
+
+    /**
+     * The directory snapshot as dialog data: the routes, why they are missing
+     * when they are, and whether the session route is the only choice.
+     *
+     * `failures` and `error` are the directory's own diagnostics; surfacing them
+     * is what lets the dialog say "CPA: 401" instead of a generic note.
+     */
+    function modelCatalogOf(ctx, sessionId) {
+      const options = [{ value: 'session', label: zh['panel.modelSession'] }]
+      const directory = resolveModelDirectory(ctx, sessionId)
+      let snapshot
+      try {
+        snapshot = directory?.store?.getSnapshot?.()
+      } catch {
+        snapshot = undefined
+      }
+      for (const group of snapshot?.groups ?? []) {
+        for (const model of group?.models ?? []) {
+          const id = model?.id ?? model?.model
+          if (typeof id !== 'string' || id === '') continue
+          options.push({
+            value: `${group.id}/${id}`,
+            label: `${group.name ?? group.id} / ${model.name ?? id}`,
+          })
+        }
+      }
+      const failures = Array.isArray(snapshot?.failures)
+        ? snapshot.failures
+          .filter((failure) => failure !== null && typeof failure === 'object')
+          .map((failure) => ({
+            id: String(failure.id ?? ''),
+            name: String(failure.name ?? failure.id ?? ''),
+            message: String(failure.message ?? ''),
+          }))
+        : []
+      return {
+        options,
+        directory,
+        status: snapshot?.status,
+        error: typeof snapshot?.error === 'string' && snapshot.error !== '' ? snapshot.error : undefined,
+        failures,
+        onlySession: options.length === 1,
+      }
+    }
+
+    /** Available subagent models from the harness model directory, when present. */
+    function readModelOptions(ctx, sessionId) {
+      return modelCatalogOf(ctx, sessionId).options
+    }
+
+    /**
+     * Validate the model route the dialog is about to submit.
+     *
+     * Mirrors the Host parser (`resolveSubagentModel`): blank or "session"
+     * follows the calling session, anything else must be `provider/model` with
+     * the first slash strictly inside. Validating here keeps an obvious typo
+     * from round-tripping to the server just to be rejected.
+     */
+    function resolveDialogModel({ selectValue, manualText }) {
+      const manual = typeof manualText === 'string' ? manualText.trim() : ''
+      const selected = typeof selectValue === 'string' ? selectValue : ''
+      const candidate = manual !== '' ? manual : (selected !== '' ? selected : 'session')
+      if (candidate === 'session') return { ok: true, value: 'session' }
+      const slash = candidate.indexOf('/')
+      if (slash <= 0 || slash === candidate.length - 1) {
+        return { ok: false, message: `${zh['panel.modelInvalid']}（${candidate}）` }
+      }
+      return { ok: true, value: candidate }
+    }
+
+    /**
+     * What the panel does with a `/configure` result.
+     *
+     * The run id is the whole point: a failed/cancelled run (or a hot update of
+     * a running one) keeps its id, and `setSelected(sameId)` is a React no-op —
+     * so the trace has to be re-read explicitly, or the header keeps showing
+     * the settings the user just replaced. A completed run gets a successor id
+     * and the panel follows it. A rejection keeps the dialog open with the
+     * Host's own message, because the message is the actionable part.
+     */
+    function configOutcome({ traceRunId, result, failure } = {}) {
+      if (failure !== undefined && failure !== null) {
+        const message = typeof failure === 'string' ? failure : (failure.message ?? String(failure))
+        return { close: false, error: String(message) }
+      }
+      const runId = typeof result?.runId === 'string' && result.runId !== '' ? result.runId : undefined
+      if (runId === undefined) return { close: true }
+      if (typeof traceRunId === 'string' && traceRunId !== '' && runId === traceRunId) {
+        return { close: true, reload: runId }
+      }
+      return { close: true, select: runId }
     }
 
     /**
@@ -1453,39 +1560,77 @@ window.__ModuleLoader__.load({
 
     /* --------------------------------------------------------------- config */
 
-    function ConfigDialog({ trace, sessionId, ctx, onClose, onApply, busy }) {
+    function ConfigDialog({ trace, sessionId, ctx, onClose, onApply, busy, error }) {
       const [maxConcurrency, setMaxConcurrency] = useState(Number(trace.maxConcurrency) || 13)
       const [, setCatalogVersion] = useState(0)
-      // The directory is lazy: ask it to load, then re-read its snapshot. A
-      // composition without the service simply keeps the session option.
-      useEffect(() => {
-        let cancelled = false
-        try {
-          const directory = ctx?.get?.('modelDirectories')?.directoryFor?.(sessionId)
-          const loading = directory?.load?.()
-          if (loading?.then !== undefined) {
-            loading.then(() => {
-              if (cancelled !== true) setCatalogVersion((value) => value + 1)
-            }, () => {})
-          }
-        } catch {
-          // ignore: the fallback note explains the limited choice
-        }
-        return () => { cancelled = true }
-      }, [ctx, sessionId])
+      const [localError, setLocalError] = useState(undefined)
       const [model, setModel] = useState(
         trace.subagentModel === null || trace.subagentModel === undefined || trace.subagentModel === '会话模型'
           ? 'session'
-          : trace.subagentModel,
+          : String(trace.subagentModel),
       )
-      const options = readModelOptions(ctx, sessionId)
+      const [manual, setManual] = useState('')
+      // The directory is live, not a one-shot read: subscribe so a catalog that
+      // arrives (or a provider that fails) after the dialog opened shows up
+      // without closing it. `load()` is only the trigger.
+      useEffect(() => {
+        let cancelled = false
+        const bump = () => {
+          if (cancelled !== true) setCatalogVersion((value) => value + 1)
+        }
+        let unsubscribe
+        let loading
+        try {
+          const directory = resolveModelDirectory(ctx, sessionId)
+          unsubscribe = directory?.store?.subscribe?.(bump)
+          loading = directory?.load?.()
+        } catch {
+          // no directory service in this composition: the session option and
+          // the manual entry below are still usable
+        }
+        if (loading?.then !== undefined) loading.then(bump, bump)
+        return () => {
+          cancelled = true
+          try {
+            unsubscribe?.()
+          } catch {
+            // the service is already gone
+          }
+        }
+      }, [ctx, sessionId])
+      const catalog = modelCatalogOf(ctx, sessionId)
+      const options = catalog.options
       // A pinned model must stay visible before (or without) the directory:
       // otherwise the select has no matching option and React shows the first
       // one, falsely reading as "follow the session model".
       if (model !== 'session' && !options.some((option) => option.value === model)) {
         options.unshift({ value: model, label: model })
       }
-      const onlySession = options.length === 1
+      // Say precisely why the list is short: no service, an empty catalog, or
+      // the providers' own failures. A generic note hid real 401s.
+      const catalogFailed = catalog.status === 'error' || catalog.error !== undefined || catalog.failures.length > 0
+      const note = catalog.directory === undefined
+        ? zh['panel.modelUnavailable']
+        : catalogFailed
+          ? `${zh['panel.modelLoadFailed']} ${
+            catalog.failures.length > 0
+              ? catalog.failures.map((failure) => `${failure.name}：${failure.message}`).join('；')
+              : (catalog.error ?? '')
+          }`.trim()
+          : catalog.onlySession ? zh['panel.modelEmpty'] : undefined
+      // A partly failed directory still blocks routes that never loaded, so the
+      // manual entry appears whenever the list is incomplete — not just empty.
+      const manualAvailable = catalog.onlySession || catalogFailed
+      const shownError = error ?? localError
+      const apply = () => {
+        const resolved = resolveDialogModel({ selectValue: model, manualText: manual })
+        if (resolved.ok !== true) {
+          setLocalError(resolved.message)
+          return
+        }
+        setLocalError(undefined)
+        onApply?.({ maxConcurrency, subagentModel: resolved.value })
+      }
       return h('div', { style: S.dialogBackdrop, role: 'dialog', 'aria-modal': 'true', 'data-testid': 'config-dialog' }, [
         h('div', { key: 'card', style: S.dialogCard }, [
           h('div', { key: 't', style: { ...S.title, flex: 'none' } }, zh['panel.configTitle']),
@@ -1513,18 +1658,42 @@ window.__ModuleLoader__.load({
               'data-testid': 'model-select',
             }, options.map((option) => h('option', { key: option.value, value: option.value }, option.label))),
           ]),
-          onlySession ? h('div', { key: 'note', style: S.meta }, zh['panel.modelUnavailable']) : null,
+          // Without a complete directory there is nothing to pick from for some
+          // routes, so the dialog accepts the route the user already knows.
+          // Manual wins over the select; blank keeps the select.
+          manualAvailable
+            ? h('div', { key: 'manual', style: { display: 'flex', flexDirection: 'column', gap: 4 } }, [
+              h('div', { key: 'l', style: { display: 'flex', alignItems: 'baseline', gap: 6 } }, [
+                h('span', { key: 'n', style: { fontSize: 12.5, color: T.labelSecondary } }, zh['panel.modelManual']),
+                h('span', { key: 'h', style: S.label }, zh['panel.modelManualHint']),
+              ]),
+              h('input', {
+                key: 'i',
+                type: 'text',
+                style: { ...S.select, maxWidth: 'none', width: '100%', boxSizing: 'border-box' },
+                placeholder: 'provider/model',
+                value: manual,
+                onChange: (event) => setManual(event.currentTarget.value),
+                'aria-label': zh['panel.modelManual'],
+                'data-testid': 'model-manual',
+              }),
+            ])
+            : null,
+          note === undefined ? null : h('div', { key: 'note', style: S.meta, 'data-testid': 'model-note' }, note),
+          shownError === undefined
+            ? null
+            : h('div', { key: 'err', style: S.error, role: 'alert', 'data-testid': 'config-error' }, String(shownError)),
           h('div', { key: 'actions', style: { display: 'flex', gap: 8, justifyContent: 'flex-end', paddingTop: 4 } }, [
             h('button', { key: 'cancel', type: 'button', className: 'dsh-wf-btn', style: S.button, onClick: onClose }, zh['panel.cancel']),
             h('button', {
               key: 'apply', type: 'button',
               style: { ...S.button, background: T.accent, borderColor: T.accent, color: '#ffffff' },
               disabled: busy === true,
-              onClick: () => onApply?.({ maxConcurrency, subagentModel: model }),
+              onClick: apply,
               'data-testid': 'config-apply',
             }, busy === true ? zh['panel.loading'] : zh['panel.apply']),
           ]),
-        ]),
+        ].filter(Boolean)),
       ])
     }
 
@@ -1817,7 +1986,13 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState(undefined)
       const [busy, setBusy] = useState(false)
       const [configOpen, setConfigOpen] = useState(false)
+      // Configuring a run is a conversation with the user: a rejection belongs
+      // in the dialog they are looking at, not on the page behind it.
+      const [configError, setConfigError] = useState(undefined)
       const [sessionAutoApprove, setSessionAutoApprove] = useState(false)
+      // A full-page panel has no session of its own; the selected run's parent
+      // is then the identity the dialog and the request must use.
+      const dialogSessionId = effectiveSessionId(trace, sessionId)
 
       const loadSessionPolicy = useCallback(async () => {
         if (scope !== 'session' || sessionId === undefined) {
@@ -1872,6 +2047,10 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         setSelected(undefined)
         setTrace(undefined)
+        // The old run's configuration dialog (and its last rejection) does not
+        // belong to whatever the panel shows next.
+        setConfigOpen(false)
+        setConfigError(undefined)
       }, [sessionId, scope])
 
       useEffect(() => {
@@ -1938,17 +2117,27 @@ window.__ModuleLoader__.load({
         setBusy(true)
         try {
           const result = await callRoute('configure', {
-            runId: trace.runId, maxConcurrency, subagentModel,
+            runId: trace.runId,
+            // Same ownership field /run takes: the Host can then authorize a
+            // change the way it authorizes a read. Older Hosts ignore it.
+            ...(dialogSessionId === undefined ? {} : { sessionId: dialogSessionId }),
+            maxConcurrency, subagentModel,
           })
-          setConfigOpen(false)
+          const outcome = configOutcome({ traceRunId: trace.runId, result })
+          setConfigError(undefined)
+          if (outcome.close === true) setConfigOpen(false)
           await loadRuns(true)
-          if (typeof result?.runId === 'string') setSelected(result.runId)
+          if (outcome.select !== undefined) setSelected(outcome.select)
+          // Same run id (in-place resume or a hot update): selecting it again
+          // is a no-op in React, so the trace has to be re-read explicitly.
+          if (outcome.reload !== undefined) await loadTrace(outcome.reload, true)
         } catch (failure) {
-          setError(failure instanceof Error ? failure.message : String(failure))
+          const outcome = configOutcome({ traceRunId: trace.runId, failure })
+          setConfigError(outcome.error)
         } finally {
           setBusy(false)
         }
-      }, [trace, loadRuns])
+      }, [trace, dialogSessionId, loadRuns, loadTrace])
 
       const removeRun = useCallback(async (runId) => {
         if (!runId) return
@@ -2048,7 +2237,10 @@ window.__ModuleLoader__.load({
               key: `detail-inner:${trace.runId}`,
               trace, ctx,
               onCancel: stop, onResume: resume, busy,
-              onConfigure: () => setConfigOpen(true),
+              onConfigure: () => {
+                setConfigError(undefined)
+                setConfigOpen(true)
+              },
               onSelectRun: (runId) => setSelected(runId),
             }),
           ]))
@@ -2061,7 +2253,8 @@ window.__ModuleLoader__.load({
         configOpen && trace !== undefined
           ? h(ConfigDialog, {
             key: `config:${trace.runId}`,
-            trace, sessionId, ctx, busy,
+            trace, sessionId: dialogSessionId, ctx, busy,
+            error: configError,
             onClose: () => setConfigOpen(false),
             onApply: applyConfig,
           })
@@ -2134,7 +2327,7 @@ window.__ModuleLoader__.load({
         RunCard, RunSwitcher, RunDetail, RunHeader, PhaseRow, PhaseTimeline, Avatar, AvatarCluster, RolePill,
         ScopeChips, SubAgentRoster, ConfigDialog, ConcurrencyPill, WorkflowPage, WorkflowRightTab,
         openSubagentSession, resolveSessionCwd, readModelOptions, actorStatesOf, defaultScopeFor, currentSessionIdFrom, runsQueryFor,
-        openSubagentFromRoster,
+        openSubagentFromRoster, effectiveSessionId, resolveModelDirectory, modelCatalogOf, resolveDialogModel, configOutcome,
       },
 
       inject: ['slots'],

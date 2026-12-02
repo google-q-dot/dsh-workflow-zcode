@@ -195,27 +195,36 @@ export function createActorPool({
    * `最大并发数` is the second number, and it has to be enforced here: a fan-out
    * of twenty asks would otherwise start twenty children at once.
    */
-  const limit = Math.max(1, Math.min(64, Number.isFinite(maxConcurrency) ? Math.floor(maxConcurrency) : 13))
+  const normalizeLimit = (value) => Math.max(1, Math.min(64, Math.floor(value)))
+  let limit = normalizeLimit(Number.isFinite(maxConcurrency) ? maxConcurrency : 13)
   let active = 0
   let peak = 0
+  let disposed = false
   const waiters = []
+  /** Admit queued turns, oldest first, while slots are free. */
+  const pump = () => {
+    while (active < limit && waiters.length > 0) {
+      const next = waiters.shift()
+      active += 1
+      peak = Math.max(peak, active)
+      next.resolve()
+    }
+  }
   const acquire = () => {
+    if (disposed) return Promise.reject(new Error('the actor pool is already disposed'))
     if (active < limit) {
       active += 1
       peak = Math.max(peak, active)
       return Promise.resolve()
     }
-    return new Promise((resolve) => waiters.push(resolve))
+    return new Promise((resolve, reject) => waiters.push({ resolve, reject }))
   }
   const release = () => {
-    const next = waiters.shift()
-    if (next !== undefined) {
-      // Hand the slot straight over: active stays at the limit, no window for a
-      // newcomer to jump the queue and overshoot.
-      next()
-      return
-    }
-    active -= 1
+    // Decrement BEFORE re-admitting: a turn that finishes must never hand its
+    // slot straight to a waiter while the limit has been lowered meanwhile,
+    // which would recreate the old (higher) number of turns in flight.
+    active = Math.max(0, active - 1)
+    pump()
   }
   const withSlot = async (fn) => {
     await acquire()
@@ -448,6 +457,29 @@ export function createActorPool({
       return { active, peak, limit, created, waiting: waiters.length }
     },
 
+    /**
+     * Change the simultaneous-turn ceiling while the run is live.
+     *
+     * Raising it admits queued asks immediately (FIFO). Lowering it does NOT
+     * cancel or interrupt a running turn — the origin's settings apply to
+     * admission, not to work already in flight — it only stops new turns until
+     * `active` drops below the new value. Returns the effective (clamped) limit.
+     *
+     * @param {number} next
+     * @returns {number}
+     */
+    setMaxConcurrency(next) {
+      const value = Number(next)
+      if (!Number.isFinite(value)) throw new TypeError('maxConcurrency must be a finite number')
+      const effective = normalizeLimit(value)
+      if (effective === limit) return limit
+      const from = limit
+      limit = effective
+      notify({ type: 'concurrency-changed', from, to: effective, active, waiting: waiters.length })
+      pump()
+      return limit
+    },
+
     /** Every actor this run created, for the journal and the panel. */
     list() {
       return [...actors.values()].map((actor) => ({
@@ -456,13 +488,20 @@ export function createActorPool({
         name: actor.name,
         persona: actor.persona,
         sessionId: actor.sessionId,
-        model: actor.model,
+        // A runtime-level model switch updates the live agent, not the value
+        // captured at creation; ask the runtime when it can report the truth so
+        // the journal records the route the actor is actually on.
+        model: (typeof runtime.modelOf === 'function' ? runtime.modelOf(actor.handle) : undefined) ?? actor.model,
         asks: actor.asks,
       }))
     },
 
     /** Tear down every child session this run owned. */
     async dispose() {
+      disposed = true
+      for (const waiter of waiters.splice(0)) {
+        waiter.reject(new Error('the run ended before this subagent turn could start'))
+      }
       const handles = [...actors.values()]
       actors.clear()
       queues.clear()

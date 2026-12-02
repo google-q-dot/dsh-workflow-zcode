@@ -400,3 +400,146 @@ test('rehydrate: a rebuilt actor gets a NEW session and says which one it replac
   // The fresh id still ends in the actor's identity so it stays traceable.
   assert.match(rehydrated.sessionId, /^sess_dwf-run-1-actor_1_1/)
 })
+
+/* -------------------------------------------------------------------------- */
+/* Runtime hot update: the semaphore is adjustable while a run is in flight.   */
+/* -------------------------------------------------------------------------- */
+
+const flush = async (rounds = 4) => {
+  for (let index = 0; index < rounds; index += 1) await new Promise((resolve) => setImmediate(resolve))
+}
+
+async function waitFor(predicate, message) {
+  for (let round = 0; round < 200; round += 1) {
+    if (predicate()) return
+    await new Promise((resolve) => setTimeout(resolve, 1))
+  }
+  assert.fail(message ?? 'condition was never met')
+}
+
+/** A runtime whose turns stay in flight until the test releases them. */
+function gatedRuntime() {
+  const gates = []
+  const runtime = {
+    gates,
+    created: [],
+    active: 0,
+    maxInFlight: 0,
+    async createActor({ sessionId, name }) {
+      const handle = { sessionId, name, released: 0 }
+      runtime.created.push(handle)
+      return handle
+    },
+    sendTurn() {
+      runtime.active += 1
+      runtime.maxInFlight = Math.max(runtime.maxInFlight, runtime.active)
+      return new Promise((resolve) => {
+        const gate = {
+          released: false,
+          release: () => {
+            if (gate.released) return
+            gate.released = true
+            runtime.active -= 1
+            resolve()
+          },
+        }
+        gates.push(gate)
+      })
+    },
+    async readReply() {
+      return 'ok'
+    },
+    async dispose() {},
+  }
+  return runtime
+}
+
+test('actor pool: raising maxConcurrency admits queued asks immediately', async () => {
+  const runtime = gatedRuntime()
+  const events = []
+  const pool = createActorPool({
+    runId: 'run-hot',
+    cwd: '/w',
+    maxConcurrency: 1,
+    runtime,
+    onEvent: (event) => events.push(event),
+  })
+
+  const asks = [
+    pool.ask({ siteId: 'a#1', ordinal: 1, name: 'a', instructions: 'x' }),
+    pool.ask({ siteId: 'a#2', ordinal: 1, name: 'b', instructions: 'y' }),
+    pool.ask({ siteId: 'a#3', ordinal: 1, name: 'c', instructions: 'z' }),
+  ]
+  await waitFor(() => runtime.gates.length === 1, 'the first ask should hold the only slot')
+
+  assert.equal(pool.setMaxConcurrency(3), 3)
+  await waitFor(() => runtime.gates.length === 3, 'raising the limit must admit the waiters')
+  assert.equal(pool.stats().active, 3)
+  assert.equal(pool.stats().limit, 3)
+  assert.equal(pool.stats().waiting, 0)
+  assert.equal(runtime.maxInFlight, 3)
+
+  const change = events.find((event) => event.type === 'concurrency-changed')
+  assert.deepEqual([change.from, change.to], [1, 3])
+
+  for (const gate of runtime.gates.splice(0)) gate.release()
+  await Promise.all(asks)
+})
+
+test('actor pool: lowering maxConcurrency never interrupts a running turn', async () => {
+  const runtime = gatedRuntime()
+  const pool = createActorPool({ runId: 'run-hot', cwd: '/w', maxConcurrency: 3, runtime })
+
+  const running = [
+    pool.ask({ siteId: 'a#1', ordinal: 1, name: 'a', instructions: 'x' }),
+    pool.ask({ siteId: 'a#2', ordinal: 1, name: 'b', instructions: 'y' }),
+    pool.ask({ siteId: 'a#3', ordinal: 1, name: 'c', instructions: 'z' }),
+  ]
+  await waitFor(() => runtime.gates.length === 3, 'three turns should be in flight')
+
+  assert.equal(pool.setMaxConcurrency(1), 1)
+  // The three live turns keep their slots; cancelling them is the one thing a
+  // settings change must never do.
+  assert.equal(pool.stats().active, 3)
+
+  const queued = [
+    pool.ask({ siteId: 'b#1', ordinal: 1, name: 'd', instructions: '1' }),
+    pool.ask({ siteId: 'b#2', ordinal: 1, name: 'e', instructions: '2' }),
+  ]
+  await flush()
+  assert.equal(runtime.gates.length, 3, 'no new turn starts above the lowered limit')
+
+  // Finish one: active drops to 2, still above the new limit of 1, so the queue
+  // waits. Releasing the slot directly to a waiter would recreate 3 in flight.
+  runtime.gates[0].release()
+  await flush()
+  assert.equal(runtime.gates.length, 3, 'a finished turn must not hand its slot to a waiter')
+
+  runtime.gates[1].release()
+  await flush()
+  assert.equal(runtime.gates.length, 3, 'still above the new limit')
+
+  runtime.gates[2].release()
+  await waitFor(() => runtime.gates.length === 4, 'the queue resumes once active drops below the limit')
+  assert.equal(pool.stats().active, 1)
+
+  // Admission is one at a time at the lowered limit: each finish starts exactly
+  // one queued turn, never both.
+  runtime.gates[3].release()
+  await waitFor(() => runtime.gates.length === 5, 'the second queued turn starts after the first one finishes')
+  runtime.gates[4].release()
+  await Promise.all([...running, ...queued])
+})
+
+test('actor pool: setMaxConcurrency normalises and rejects unusable values', async () => {
+  const runtime = gatedRuntime()
+  const pool = createActorPool({ runId: 'run-hot', cwd: '/w', runtime })
+
+  assert.equal(pool.setMaxConcurrency(0), 1)
+  assert.equal(pool.setMaxConcurrency(9999), 64)
+  assert.equal(pool.setMaxConcurrency(7.9), 7)
+  assert.throws(() => pool.setMaxConcurrency('many'), TypeError)
+  assert.throws(() => pool.setMaxConcurrency(Number.NaN), TypeError)
+  // A rejected value leaves the previous limit untouched.
+  assert.equal(pool.stats().limit, 7)
+})

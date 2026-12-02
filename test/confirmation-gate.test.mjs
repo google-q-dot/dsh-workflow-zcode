@@ -35,7 +35,7 @@ const worker = agent('analyst', { system: 'analyse carefully' })
 return await worker.ask<string>('ping')
 `.trim()
 
-function makeHarness({ journalFile, ask, confirmExecution } = {}) {
+function makeHarness({ journalFile, ask, confirmExecution, llm } = {}) {
   const registeredTools = []
   const routes = new Map()
   let spawnCalls = 0
@@ -78,11 +78,13 @@ function makeHarness({ journalFile, ask, confirmExecution } = {}) {
       },
     },
     ...(ask === undefined ? {} : { userQuestions: { ask } }),
+    ...(llm === undefined ? {} : { llm }),
     get(name) {
       if (name === 'connection') return ctx.connection
       if (name === 'subprocess') return ctx.subprocess
       if (name === 'subagents') return ctx.subagents
       if (name === 'userQuestions') return ctx.userQuestions
+      if (name === 'llm') return ctx.llm
       return undefined
     },
   }
@@ -188,10 +190,9 @@ test('confirm gate: prompt sends workflow details, 3 choices, caller agent & sig
     assert.equal(requests.length, 1)
     assert.equal(requests[0].agent, agent)
     assert.equal(requests[0].signal, ac.signal)
-    assert.equal(requests[0].questions.length, 1)
+    assert.equal(requests[0].questions.length, 2)
 
-    const q = requests[0].questions[0]
-    assert.equal(q.id, 'workflow_execution_confirm')
+    const q = requests[0].questions.find((entry) => entry.id === 'workflow_execution_confirm')
     assert.equal(q.multiSelect, false)
     assert.deepEqual(
       q.options.map((o) => o.label),
@@ -203,6 +204,13 @@ test('confirm gate: prompt sends workflow details, 3 choices, caller agent & sig
     assert.match(q.detail, /收集/)
     assert.match(q.detail, /analyst/)
     assert.match(q.detail, /~~~~ts/)
+
+    // The second question keeps the current route as the recommended first
+    // option, so a user who only wants to approve can just continue.
+    const modelQuestion = requests[0].questions.find((entry) => entry.id === 'workflow_subagent_model')
+    assert.equal(modelQuestion.multiSelect, false)
+    assert.equal(modelQuestion.options[0].label, '保留当前设置：openai/gpt-5（推荐）')
+    assert.ok(modelQuestion.question.includes('provider/model'))
 
     assert.equal(result.executed, false)
     assert.equal(result.confirmation?.decision, 'rejected')
@@ -652,6 +660,353 @@ test('session-policy route and client revoke pill integrate cleanly', async () =
     assert.equal(findPill(treeAfterRevoke), undefined, 'pill disappears once revoked')
 
     journal.close()
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+/* --------------------------------------------------------------------------
+ * Model selection at the confirmation card.
+ *
+ * The real Host renders questions one page at a time; the answer batch is
+ * still one array. These cases drive that exact shape and inspect the journal
+ * afterwards, because the invariant is "approved -> plan records the chosen
+ * route" and "not approved/invalid -> zero side effects".
+ * ------------------------------------------------------------------------ */
+
+const MODEL_CATALOG = {
+  listProviders: () => [{ id: 'cpa', name: 'CPA' }, { id: 'magpie', name: 'Magpie' }],
+  listModels: async (provider) => (provider === 'cpa'
+    ? [{ id: 'gpt-6', name: 'GPT 6' }]
+    : [{ id: 'kimi', name: 'Kimi' }]),
+}
+
+function pickModelQuestion(request) {
+  const question = request.questions.find((entry) => entry.id === 'workflow_subagent_model')
+  assert.ok(question !== undefined, 'the confirmation card must ask for the subagent model')
+  return question
+}
+
+test('confirm gate: choosing a catalog model before a run is recorded in the plan', needsTs, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'zcode-confirm-model-run-'))
+  const file = join(directory, 'runs.db')
+  try {
+    const harness = makeHarness({
+      journalFile: file,
+      llm: MODEL_CATALOG,
+      ask: async (request) => {
+        assert.equal(request.questions.length, 2)
+        const model = pickModelQuestion(request)
+        assert.equal(model.options[0].label.includes('推荐'), true, 'the current setting is the preselected first option')
+        assert.ok(model.options.some((option) => option.label === 'CPA / GPT 6'))
+        assert.ok(model.options.some((option) => option.label === 'Magpie / Kimi'))
+        const kimi = model.options.find((option) => option.label === 'Magpie / Kimi')
+        return {
+          answers: [
+            { id: 'workflow_execution_confirm', selected: [CONFIRM_OPTIONS.once] },
+            { id: 'workflow_subagent_model', selected: [kimi.label] },
+          ],
+        }
+      },
+    })
+
+    const res = await harness.runTool.execute({ name: 'model-run', script: SIMPLE_SCRIPT }, { agent: { id: 'sess-model' } })
+    assert.match(res.error.message, /__sandbox_seam__/)
+
+    const journal = openJournal({ file })
+    try {
+      const [run] = journal.listRuns({ parentSessionId: 'sess-model', limit: 10 })
+      assert.equal(run.plan.subagentModel.mode, 'fixed')
+      assert.equal(run.plan.subagentModel.provider, 'magpie')
+      assert.equal(run.plan.subagentModel.model, 'kimi')
+      assert.equal(run.plan.subagentModel.label, 'magpie/kimi')
+    } finally {
+      journal.close()
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('confirm gate: a custom provider/model in question 2 is validated and applied', needsTs, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'zcode-confirm-model-custom-'))
+  const file = join(directory, 'runs.db')
+  try {
+    const harness = makeHarness({
+      journalFile: file,
+      ask: async () => ({
+        answers: [
+          { id: 'workflow_execution_confirm', selected: [CONFIRM_OPTIONS.session] },
+          { id: 'workflow_subagent_model', selected: [], custom: '  cpa/gpt-6-custom  ' },
+        ],
+      }),
+    })
+    const res = await harness.runTool.execute({ name: 'custom-model', script: SIMPLE_SCRIPT }, { agent: { id: 'sess-custom' } })
+    assert.match(res.error.message, /__sandbox_seam__/)
+
+    const journal = openJournal({ file })
+    try {
+      const [run] = journal.listRuns({ parentSessionId: 'sess-custom', limit: 10 })
+      assert.equal(run.plan.subagentModel.label, 'cpa/gpt-6-custom')
+      assert.equal(journal.isSessionAutoApproved('sess-custom'), true)
+    } finally {
+      journal.close()
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('confirm gate: an invalid model string fails closed before any run is created', needsTs, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'zcode-confirm-model-bad-'))
+  const file = join(directory, 'runs.db')
+  try {
+    for (const custom of ['not-a-model', 'cpa/', '/gpt']) {
+      const harness = makeHarness({
+        journalFile: file,
+        ask: async () => ({
+          answers: [
+            { id: 'workflow_execution_confirm', selected: [CONFIRM_OPTIONS.once] },
+            { id: 'workflow_subagent_model', selected: [], custom },
+          ],
+        }),
+      })
+      const res = await harness.runTool.execute({ name: 'bad-model', script: SIMPLE_SCRIPT }, { agent: { id: 'sess-bad' } })
+      assert.equal(res.executed, false)
+      assert.equal(res.error.code, 'invalid_subagent_model')
+      assert.match(res.error.message, /provider\/model/)
+      assert.equal(harness.counts().spawnCalls, 0)
+    }
+
+    const journal = openJournal({ file })
+    try {
+      assert.equal(journal.listRuns({ limit: 20 }).length, 0)
+    } finally {
+      journal.close()
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('confirm gate: rejecting or revising with a model answer keeps zero side effects', needsTs, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'zcode-confirm-model-decline-'))
+  const file = join(directory, 'runs.db')
+  try {
+    const cases = [
+      {
+        label: 'reject',
+        answer: { id: 'workflow_execution_confirm', selected: [CONFIRM_OPTIONS.reject] },
+        decision: 'rejected',
+      },
+      {
+        label: 'revise',
+        answer: { id: 'workflow_execution_confirm', selected: [CONFIRM_OPTIONS.once], custom: '不要跑' },
+        decision: 'revise',
+      },
+    ]
+    for (const entry of cases) {
+      const harness = makeHarness({
+        journalFile: file,
+        llm: MODEL_CATALOG,
+        ask: async () => ({
+          answers: [
+            entry.answer,
+            { id: 'workflow_subagent_model', selected: ['cpa/gpt-6'] },
+          ],
+        }),
+      })
+      const res = await harness.runTool.execute({ name: `decline-${entry.label}`, script: SIMPLE_SCRIPT }, { agent: { id: 'sess-decline' } })
+      assert.equal(res.executed, false)
+      assert.equal(res.confirmation.decision, entry.decision)
+      assert.equal(harness.counts().spawnCalls, 0)
+    }
+
+    const journal = openJournal({ file })
+    try {
+      assert.equal(journal.listRuns({ limit: 20 }).length, 0)
+    } finally {
+      journal.close()
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('confirm gate: an answer without question 2 keeps the resolved model', needsTs, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'zcode-confirm-model-legacy-'))
+  const file = join(directory, 'runs.db')
+  try {
+    const harness = makeHarness({
+      journalFile: file,
+      ask: async () => ({ answers: [{ id: 'workflow_execution_confirm', selected: [CONFIRM_OPTIONS.once] }] }),
+    })
+    await harness.runTool.execute(
+      { name: 'legacy-answer', script: SIMPLE_SCRIPT, subagent_model: 'cpa/gpt-6' },
+      { agent: { id: 'sess-legacy' } },
+    )
+    const journal = openJournal({ file })
+    try {
+      const [run] = journal.listRuns({ parentSessionId: 'sess-legacy', limit: 10 })
+      assert.equal(run.plan.subagentModel.label, 'cpa/gpt-6')
+    } finally {
+      journal.close()
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('confirm gate: a resume can switch the stored model before it runs', needsTs, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'zcode-confirm-model-resume-'))
+  const file = join(directory, 'runs.db')
+  try {
+    const ts = resolveTypeScript()
+    const { compile } = await import('../src/compiler.mjs')
+    const { createHash } = await import('node:crypto')
+    const facadeText = await readFile(new URL('../facade.d.ts', import.meta.url), 'utf8')
+    const compiled = compile({ body: SIMPLE_SCRIPT, facade: facadeText, ts, bodyLineOffset: 0 })
+    assert.equal(compiled.ok, true)
+    const hash = createHash('sha256').update(compiled.code, 'utf8').digest('hex')
+
+    const seed = openJournal({ file })
+    seed.createRun({
+      id: 'run-model-resume',
+      parentSessionId: 'sess-model-res',
+      cwd: directory,
+      name: 'res-wf',
+      scriptText: compiled.code,
+      scriptHash: hash,
+      plan: {
+        source: SIMPLE_SCRIPT,
+        phases: compiled.phases,
+        actors: compiled.actors,
+        maxConcurrency: 5,
+        subagentModel: { mode: 'session', label: '会话模型' },
+      },
+      args: {},
+      capsMaxConcurrency: 5,
+    })
+    seed.settleRun('run-model-resume', { status: 'failed', failure: { message: 'boom' } })
+    seed.close()
+
+    const harness = makeHarness({
+      journalFile: file,
+      llm: MODEL_CATALOG,
+      ask: async (request) => {
+        const gpt = pickModelQuestion(request).options.find((option) => option.label === 'CPA / GPT 6')
+        return {
+          answers: [
+            { id: 'workflow_execution_confirm', selected: [CONFIRM_OPTIONS.once] },
+            { id: 'workflow_subagent_model', selected: [gpt.label] },
+          ],
+        }
+      },
+    })
+    const res = await harness.resumeTool.execute({ run_id: 'run-model-resume' }, { agent: { id: 'sess-model-res' } })
+    assert.match(res.error.message, /__sandbox_seam__/)
+    assert.equal(res.executed, undefined)
+
+    const journal = openJournal({ file })
+    try {
+      const run = journal.getRun('run-model-resume')
+      assert.equal(run.plan.subagentModel.label, 'cpa/gpt-6')
+      assert.equal(run.status, 'failed', 'the sandbox seam failed the resumed attempt; no new run was created')
+      const configured = journal.listEventsOfType('run-model-resume', 'run-configured')
+      assert.equal(configured.length, 1)
+      assert.equal(configured[0].payload.origin, 'confirmation')
+      assert.deepEqual(configured[0].payload.changes.map((change) => change.field), ['subagentModel'])
+      assert.equal(journal.listRuns({ parentSessionId: 'sess-model-res', limit: 20 }).length, 1)
+    } finally {
+      journal.close()
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('confirm gate: a failing model catalog never blocks the card or the run', needsTs, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'zcode-confirm-model-catalog-fail-'))
+  const file = join(directory, 'runs.db')
+  try {
+    const catalogs = [
+      { listProviders: () => { throw new Error('llm unavailable') } },
+      {
+        listProviders: () => [{ id: 'cpa', name: 'CPA' }, { id: 'dead', name: 'Dead' }],
+        listModels: async (provider) => {
+          if (provider === 'dead') throw new Error('401 unauthorized')
+          return [{ id: 'gpt-6', name: 'GPT 6' }]
+        },
+      },
+    ]
+    for (const [index, llm] of catalogs.entries()) {
+      const harness = makeHarness({
+        journalFile: file,
+        llm,
+        ask: async (request) => {
+          const model = pickModelQuestion(request)
+          assert.ok(model.options.length >= 1, 'the current setting is always offered')
+          return {
+            answers: [
+              { id: 'workflow_execution_confirm', selected: [CONFIRM_OPTIONS.once] },
+              { id: 'workflow_subagent_model', selected: [], custom: `cpa/manual-${index}` },
+            ],
+          }
+        },
+      })
+      const res = await harness.runTool.execute({ name: `catalog-fail-${index}`, script: SIMPLE_SCRIPT }, { agent: { id: `sess-cat-${index}` } })
+      assert.match(res.error.message, /__sandbox_seam__/)
+    }
+
+    const journal = openJournal({ file })
+    try {
+      const runs = journal.listRuns({ limit: 10 })
+      assert.equal(runs.length, 2)
+      assert.deepEqual(runs.map((run) => run.plan.subagentModel.label).sort(), ['cpa/manual-0', 'cpa/manual-1'])
+    } finally {
+      journal.close()
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('confirm gate: question 2 can switch a pinned run back to the session model', needsTs, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'zcode-confirm-model-session-'))
+  const file = join(directory, 'runs.db')
+  try {
+    const harness = makeHarness({
+      journalFile: file,
+      llm: MODEL_CATALOG,
+      ask: async (request) => {
+        const model = pickModelQuestion(request)
+        // The current pin is the recommended first option; following the
+        // session is the separate option below it.
+        assert.equal(model.options[0].label, '保留当前设置：cpa/gpt-6（推荐）')
+        const follow = model.options.find((option) => option.label === '跟随会话模型（session）')
+        assert.ok(follow !== undefined)
+        return {
+          answers: [
+            { id: 'workflow_execution_confirm', selected: [CONFIRM_OPTIONS.once] },
+            { id: 'workflow_subagent_model', selected: [follow.label] },
+          ],
+        }
+      },
+    })
+    const res = await harness.runTool.execute(
+      { name: 'follow-session', script: SIMPLE_SCRIPT, subagent_model: 'cpa/gpt-6' },
+      { agent: { id: 'sess-follow' } },
+    )
+    assert.match(res.error.message, /__sandbox_seam__/)
+
+    const journal = openJournal({ file })
+    try {
+      const [run] = journal.listRuns({ parentSessionId: 'sess-follow', limit: 10 })
+      assert.equal(run.plan.subagentModel.mode, 'session')
+      assert.equal(run.plan.subagentModel.label, '会话模型')
+    } finally {
+      journal.close()
+    }
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
