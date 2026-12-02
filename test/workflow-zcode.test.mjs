@@ -279,11 +279,15 @@ test('client half: adds one foot-of-sidebar action and one main panel', async ()
   // with a stub `require`/`window` and drive its apply().
   const { readFile } = await import('node:fs/promises')
   const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  const patch = await readFile(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+  const pluginNames = [...patch.matchAll(/^\s*name:\s*['"]([^'"]+)['"]\s*$/gmu)].map((match) => match[1])
+  assert.deepEqual(pluginNames, [pkg.name], 'Cordis plugin name must match package.json')
   let loaded
   const window = {
     __ModuleLoader__: {
       load({ id, factory }) {
-        assert.equal(id, '@local/dsh-workflow-zcode')
+        assert.equal(id, pkg.name)
         loaded = factory(() => {
           const React = {
             createElement: () => null,

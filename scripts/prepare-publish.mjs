@@ -4,20 +4,19 @@
  *
  * The working checkout must stay installable as the desktop profile's linked
  * `@local/dsh-workflow-zcode` row, so this script NEVER edits the checkout.
- * It copies the publishable files into `dist/publish/<name>` and rewrites the
- * two places that carry the package identity:
- *
- *   - `package.json` `name` (and the public metadata / exports / files list)
- *   - `cordis.patch.yml` row `name`, which the Loader resolves through the
- *     installed profile's node_modules and must therefore equal the npm name.
+ * It copies the publishable files into `dist/publish/<name>` (or --out) and
+ * rewrites all three places that carry the package identity: package.json,
+ * the Cordis patch, and the Client ModuleLoader registration. The published
+ * files are checked before the stage is reported ready.
  *
  * Usage:
  *   node scripts/prepare-publish.mjs --name dsh-workflow-zcode \
  *     --repository https://github.com/google-q-dot/dsh-workflow-zcode [--pack]
  */
 
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { cpSync, existsSync, globSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { runInNewContext } from 'node:vm'
 import { fileURLToPath } from 'node:url'
 import { execFileSync } from 'node:child_process'
 
@@ -37,6 +36,7 @@ for (let index = 0; index < process.argv.length - 2; index += 1) {
 }
 
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+const localName = pkg.name
 const name = typeof args.name === 'string' ? args.name : 'dsh-workflow-zcode'
 const repository = typeof args.repository === 'string'
   ? args.repository.replace(/\/$/, '')
@@ -45,11 +45,76 @@ const author = typeof args.author === 'string' ? args.author : 'qiaozhao'
 
 if (!/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(name)) throw new Error(`invalid npm name: ${name}`)
 if (name.startsWith('@local/')) throw new Error('the publish name must be a public name, not the local link name')
+if (typeof localName !== 'string' || localName.length === 0) throw new Error('package.json must have a non-empty local name')
 if (!/^https:\/\/github\.com\/[^/]+\/[^/]+$/.test(repository)) throw new Error(`repository must be https://github.com/<owner>/<repo>: ${repository}`)
 
+// Fail before modifying the staging directory when either source identity is
+// absent or ambiguous. These literal registrations are the supported format.
+const sourcePatch = readFileSync(join(root, 'cordis.patch.yml'), 'utf8')
+const sourceClient = readFileSync(join(root, 'client.js'), 'utf8')
+const patchIdentity = `name: '${localName}'`
+const clientIdentity = `id: '${localName}'`
+const hasExactlyOne = (text, expected) => text.split(expected).length === 2
+if (!hasExactlyOne(sourcePatch, patchIdentity)) throw new Error(`cordis.patch.yml must contain exactly one ${patchIdentity}`)
+if (!hasExactlyOne(sourceClient, clientIdentity)) throw new Error(`client.js loader must contain exactly one ${clientIdentity}`)
+
 const out = resolve(root, typeof args.out === 'string' ? args.out : join('dist', 'publish', name))
-rmSync(out, { recursive: true, force: true })
-mkdirSync(out, { recursive: true })
+const rootReal = realpathSync(root)
+const sourceEntries = ['index.mjs', 'client.js', 'src', 'facade.d.ts', 'cordis.patch.yml', 'locale', 'icon.svg', 'README.md', 'LICENSE', '.gitignore', 'test', 'scripts', 'package.json']
+
+function insideOrEqual(parent, target) {
+  const child = relative(parent, target)
+  return child === '' || (child !== '..' && !child.startsWith(`..${sep}`) && !isAbsolute(child))
+}
+
+// Resolve existing symlinks, including a symlink in a not-yet-existing path.
+// Never let a bad --out clear the checkout, one of its sources, or their parent.
+function resolvedDestination(path) {
+  let ancestor = path
+  while (!existsSync(ancestor)) {
+    const parent = dirname(ancestor)
+    if (parent === ancestor) throw new Error(`cannot resolve output directory: ${path}`)
+    ancestor = parent
+  }
+  return resolve(realpathSync(ancestor), relative(ancestor, path))
+}
+
+const outReal = resolvedDestination(out)
+const sourcePaths = sourceEntries.map((entry) => resolvedDestination(join(root, entry)))
+if (insideOrEqual(outReal, rootReal) || sourcePaths.some((path) => insideOrEqual(path, outReal) || insideOrEqual(outReal, path))) {
+  throw new Error(`refusing to stage into or delete the checkout or a source path: ${out}`)
+}
+if (insideOrEqual(join(rootReal, '.git'), outReal)) throw new Error(`refusing to stage inside checkout .git: ${out}`)
+
+// Never treat another repository's .git directory (or its descendants) as a
+// disposable output. A .git directly IN the output is preserved below.
+for (let ancestor = outReal; ; ancestor = dirname(ancestor)) {
+  const git = join(ancestor, '.git')
+  let hasGit = false
+  try { lstatSync(git); hasGit = true } catch (error) { if (error.code !== 'ENOENT') throw error }
+  if (hasGit && insideOrEqual(git, outReal)) throw new Error(`refusing to stage inside a repository's .git: ${out}`)
+  if (dirname(ancestor) === ancestor) break
+}
+
+// Preserve both normal repositories (.git directory) and worktrees (.git file).
+// Never recursively scan, follow, or remove the existing .git entry.
+let outStat
+try {
+  outStat = lstatSync(out)
+} catch (error) {
+  if (error.code !== 'ENOENT') throw error
+}
+if (outStat !== undefined) {
+  if (!outStat.isDirectory()) throw new Error(`output must be a directory, not a file or symlink: ${out}`)
+  for (const entry of readdirSync(out)) {
+    if (entry === '.git') continue
+    const target = join(out, entry)
+    if (dirname(target) !== out || target === out) throw new Error(`unsafe output cleanup target: ${target}`)
+    rmSync(target, { recursive: true, force: true })
+  }
+} else {
+  mkdirSync(out, { recursive: true })
+}
 
 function copy(relative) {
   const source = join(root, relative)
@@ -100,10 +165,59 @@ delete published.private
 writeFileSync(join(out, 'package.json'), `${JSON.stringify(published, null, 2)}\n`)
 
 const patchPath = join(out, 'cordis.patch.yml')
-const patch = readFileSync(patchPath, 'utf8')
-const localName = pkg.name
-if (!patch.includes(`name: '${localName}'`)) throw new Error(`cordis.patch.yml does not name ${localName}`)
-writeFileSync(patchPath, patch.replace(`name: '${localName}'`, `name: '${name}'`))
+writeFileSync(patchPath, sourcePatch.replace(patchIdentity, `name: '${name}'`))
+const clientPath = join(out, 'client.js')
+writeFileSync(clientPath, sourceClient.replace(clientIdentity, `id: '${name}'`))
+
+// Exercise the staged Client entry point without invoking its lazy factory.
+// A matching string in a comment or dead branch cannot satisfy this gate.
+const stagedClient = readFileSync(clientPath, 'utf8')
+const registrations = []
+try {
+  runInNewContext(stagedClient, {
+    window: { __ModuleLoader__: { load: (registration) => registrations.push(registration) } },
+  }, { filename: clientPath, timeout: 5_000 })
+} catch (error) {
+  throw new Error(`client.js ModuleLoader registration could not be verified: ${error.message}`)
+}
+if (registrations.length !== 1 || registrations[0]?.id !== name || typeof registrations[0]?.factory !== 'function') {
+  throw new Error(`client.js ModuleLoader must register exactly one factory with identity ${name}`)
+}
+if (!hasExactlyOne(readFileSync(patchPath, 'utf8'), `name: '${name}'`)) {
+  throw new Error(`cordis.patch.yml must name exactly ${name}`)
+}
+
+// Check every actual runtime file selected by npm's files patterns. Include the
+// npm-required manifest separately. Globs are expanded from the published
+// manifest so adding a new pattern cannot silently bypass the identity gate.
+const stagedManifest = JSON.parse(readFileSync(join(out, 'package.json'), 'utf8'))
+if (stagedManifest.name !== name || Object.hasOwn(stagedManifest, 'private')) {
+  throw new Error(`package.json identity must be public and named ${name}`)
+}
+const runtimeFiles = new Set(['package.json'])
+for (const pattern of stagedManifest.files) {
+  if (typeof pattern !== 'string' || pattern.length === 0 || isAbsolute(pattern) || pattern.split('/').some((part) => part === '..')) {
+    throw new Error(`invalid package files pattern: ${pattern}`)
+  }
+  for (const match of globSync(pattern, { cwd: out })) {
+    const selected = join(out, match)
+    if (!insideOrEqual(out, selected)) throw new Error(`package file escapes staging: ${match}`)
+    const visit = (path) => {
+      const stat = lstatSync(path)
+      if (stat.isSymbolicLink()) throw new Error(`package identity scan refuses symlink: ${relative(out, path)}`)
+      if (stat.isDirectory()) {
+        for (const entry of readdirSync(path)) visit(join(path, entry))
+      } else if (stat.isFile()) {
+        runtimeFiles.add(relative(out, path))
+      }
+    }
+    visit(selected)
+  }
+}
+for (const file of runtimeFiles) {
+  const bytes = readFileSync(join(out, file))
+  if (bytes.includes(Buffer.from(localName))) throw new Error(`local package identity ${localName} remains in ${file}`)
+}
 
 const readmePath = join(out, 'README.md')
 const readme = readFileSync(readmePath, 'utf8')
@@ -120,15 +234,24 @@ const market = [
   "  zh: '在 DeepSeek Harness 中运行 ZCode .dwf.ts 动态工作流：TypeScript 编排、可持续对话的具名子代理、沙箱工作区能力、可续跑的 SQLite 运行日志，以及 ZCode 风格的右侧栏面板（实时轨迹、子代理花名册、产物、配置与续跑）。'",
   '',
 ].join('\n')
-writeFileSync(join(root, 'dist', 'dsh-market-entry.yml'), market)
+// An explicit --out is self-contained: never create or overwrite checkout
+// dist as a side effect of a temporary staging run. Preserve the historical
+// market-entry location for the default publishing path.
+const marketPath = typeof args.out === 'string'
+  ? join(out, 'dsh-market-entry.yml')
+  : join(root, 'dist', 'dsh-market-entry.yml')
 
 // Privacy / cleanliness gate over the staged text files.
 const banned = [/\/Users\/[A-Za-z0-9._-]+/u, /_authToken/iu, /NPM_TOKEN/u, /BEGIN [A-Z ]*PRIVATE KEY/u]
 const offenders = []
 const walk = (dir) => {
   for (const entry of readdirSync(dir)) {
+    // An existing .git is user-owned (including a worktree's .git file).
+    if (entry === '.git') continue
     const full = join(dir, entry)
-    if (statSync(full).isDirectory()) {
+    const stat = lstatSync(full)
+    if (stat.isSymbolicLink()) continue
+    if (stat.isDirectory()) {
       // The staging script itself contains the scan patterns; never scan it.
       if (entry === 'scripts' || entry === 'node_modules') continue
       walk(full)
@@ -143,6 +266,7 @@ const walk = (dir) => {
 }
 walk(out)
 if (offenders.length > 0) throw new Error(`privacy scan failed:\n${offenders.join('\n')}`)
+writeFileSync(marketPath, market)
 
 console.log(`publish stage: ${out}`)
 console.log(`  name: ${name}`)
