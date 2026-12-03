@@ -247,7 +247,17 @@ const handle = createLineHandler((message) => {
         failures += 1
         finish({ ok: false, error: describeError(error) })
       },
-    )
+    ).catch((error) => {
+      // A result that cannot be encoded (for example a cyclic value) throws
+      // inside the success handler. Report it rather than leaving the child
+      // process with an unhandled rejection.
+      failures += 1
+      try {
+        finish({ ok: false, error: describeError(error) })
+      } catch {
+        process.exit(1)
+      }
+    })
     return
   }
   if (message.kind === 'cancel') {
@@ -265,6 +275,12 @@ createInterface({ input: process.stdin }).on('line', handle)
 // The parent going away means nobody can answer requests: fail loudly rather
 // than hanging on a promise that can never settle.
 process.stdin.on('end', () => {
+  // A pending promise alone cannot keep Node alive. Once the host has closed
+  // stdin there can be no further protocol work, even when nothing is inflight.
+  if (keepAlive !== undefined) {
+    clearInterval(keepAlive)
+    keepAlive = undefined
+  }
   if (inflight.size === 0) return
   for (const [, entry] of inflight) entry.reject(new Error('the workflow host disconnected'))
   inflight.clear()

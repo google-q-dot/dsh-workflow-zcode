@@ -1520,8 +1520,15 @@ async function executeCompiledRun({
   if (exec.signal?.aborted === true) onAbort()
   else exec.signal?.addEventListener('abort', onAbort, { once: true })
 
+  // Own every resource from creation onward. Setup itself can fail after a
+  // child has spawned, so it belongs under the same cleanup boundary as the run.
+  let agentRuntime
+  let child
+  let tracked = false
+  let gracefulClose = false
+  try {
   // A child has no model of its own: it inherits the caller's committed request.
-  const agentRuntime = createAgentRuntime({
+  agentRuntime = createAgentRuntime({
     ctx,
     agents: ctx.get('agents') ?? ctx.agents,
     subagents: ctx.get('subagents') ?? ctx.subagents,
@@ -1588,8 +1595,8 @@ async function executeCompiledRun({
   }
 
   tracking.trackRun(runId, parentAgent.id, live)
+  tracked = true
 
-  let child
   try {
     child = createChildProcess({
       subprocess: ctx.get('subprocess') ?? ctx.subprocess,
@@ -1597,8 +1604,11 @@ async function executeCompiledRun({
       signal: controller.signal,
     })
   } catch (error) {
-    agentRuntime.close?.()
-    tracking.untrackRun(runId, parentAgent.id)
+    if (controller.signal.aborted) {
+      const failure = { message: 'the run was cancelled', code: 'cancelled' }
+      journal.settleRun(runId, { status: RUN_STATUS.cancelled, failure })
+      return { workflowId, runId, status: RUN_STATUS.cancelled, error: failure }
+    }
     journal.settleRun(runId, {
       status: RUN_STATUS.failed,
       failure: { message: messageOf(error), code: 'child_unavailable' },
@@ -1642,7 +1652,6 @@ async function executeCompiledRun({
     ]),
   )
 
-  try {
     const outcome = await executeRun({
       journal,
       runId,
@@ -1660,6 +1669,10 @@ async function executeCompiledRun({
       resumedFrom: journal.getRun(runId)?.resumedFrom,
       usage,
     })
+    // A child-reported `complete` includes a legitimate script error. Only
+    // that protocol boundary is safe for a graceful wait; watchdog, missing
+    // child, cancellation and exceptions must stop the process promptly.
+    gracefulClose = outcome.childReportedComplete === true && !controller.signal.aborted
 
     const snapshot = artifacts.snapshot()
     return {
@@ -1685,15 +1698,47 @@ async function executeCompiledRun({
       artifacts: snapshot.artifacts,
       ...(snapshot.primaryMarkdown === undefined ? {} : { primaryMarkdown: snapshot.primaryMarkdown }),
     }
-  } finally {
+  } catch (error) {
+    // Setup or executeRun can throw before it settles the journal. Never leave
+    // a spawned child's run permanently pending/running after cleanup.
     try {
-      child.terminate()
+      const row = journal.getRun(runId)
+      if (row?.status === RUN_STATUS.pending || row?.status === RUN_STATUS.running) {
+        const cancelled = controller.signal.aborted
+        journal.settleRun(runId, {
+          status: cancelled ? RUN_STATUS.cancelled : RUN_STATUS.failed,
+          failure: {
+            message: cancelled ? 'the run was cancelled' : messageOf(error),
+            code: cancelled ? 'cancelled' : 'run_setup_failed',
+          },
+        })
+      }
     } catch {
-      // already gone
+      // The host can be unloading/closing the journal; preserve the exception.
     }
-    agentRuntime.close?.()
+    throw error
+  } finally {
+    // Close resources even when setup, execution, or settlement throws. The
+    // adapter's terminate is normally synchronous, but consume a returned
+    // thenable too for older Host/mocked implementations.
+    if (child !== undefined) {
+      try {
+        if (gracefulClose && !controller.signal.aborted && typeof child.close === 'function') {
+          await child.close({ graceMs: 500 })
+        } else {
+          await child.terminate()
+        }
+      } catch {
+        // Cleanup must not replace the already-settled workflow outcome.
+        // If graceful close itself failed, still make one best-effort stop.
+        if (gracefulClose) {
+          try { await child.terminate() } catch { /* already gone */ }
+        }
+      }
+    }
+    try { await agentRuntime?.close?.() } catch { /* host may be unloading */ }
     exec.signal?.removeEventListener('abort', onAbort)
-    tracking.untrackRun(runId, parentAgent.id)
+    if (tracked) tracking.untrackRun(runId, parentAgent.id)
   }
 }
 

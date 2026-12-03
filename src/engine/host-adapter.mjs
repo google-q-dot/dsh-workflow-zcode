@@ -176,7 +176,15 @@ export function normalizeModelPolicy(input) {
  * @param {string} input.cwd
  * @param {AbortSignal} [input.signal]
  * @param {string} [input.execPath] defaults to the current Node binary
- * @returns {{ send: Function, onMessage: Function, waitForExit: Function, terminate: Function }}
+ * @returns {{ send: Function, onMessage: Function, waitForExit: Function, terminate: Function, close: Function }}
+ *
+ * Shutdown contract: `terminate()` is idempotent and never signals a child
+ * whose direct exit was observed. `close({ graceMs = 500 })` ends a writable
+ * stdin, waits for that exit, and terminates only when the grace period
+ * expires without one. A rejected `done` means an UNOBSERVED process, not an
+ * exit: only a positive result from the provider's `waitForExit()` (or a later
+ * `done` resolution) suppresses termination. The grace timer is unref'd, so it
+ * never holds the host process open.
  */
 export function createChildProcess({ subprocess, cwd, signal, execPath = process.execPath }) {
   const handle = subprocess.spawn({
@@ -204,34 +212,67 @@ export function createChildProcess({ subprocess, cwd, signal, execPath = process
 
   let stdinBroken = false
   let exited = false
-  if (typeof handle.done?.then === 'function') {
-    void handle.done.then(() => { exited = true }, () => { exited = true })
-  }
-  if (typeof handle.stdin?.on === 'function') {
-    // A child can exit or crash while the host still has an in-flight reply;
-    // handling stream errors keeps async write EPIPE from killing the host.
-    handle.stdin.on('error', () => { stdinBroken = true })
-    handle.stdin.on('close', () => { stdinBroken = true })
-  }
-
-  if (handle.stdout !== undefined) {
-    handle.stdout.on('error', () => {})
-    handle.stdout.on('data', (chunk) => feed(chunk))
-    if (typeof handle.stdout.setEncoding === 'function') handle.stdout.setEncoding('utf8')
-  } else if (handle.collected?.stdout !== undefined) {
-    // Fallback for a provider that only exposes the offset reader.
-    let offset = 0
-    const pump = () => {
-      const read = handle.collected.stdout.readFrom(offset)
-      if (read.text === '') return
-      offset = read.nextOffset
-      feed(read.text)
+  let terminated = false
+  let closePromise
+  // `done` resolving means the DIRECT child exited; provider-managed
+  // descendants are the provider's own range and are not observed here.
+  // `done` can also reject on spawn/provider failure, and a rejected
+  // observation is NOT evidence that the process exited. Keep those two apart,
+  // and consume the original rejection even when nobody calls waitForExit.
+  const completion = typeof handle.done?.then === 'function'
+    ? Promise.resolve(handle.done).then(
+      () => { exited = true; return true },
+      () => { stdinBroken = true; return false },
+    )
+    : Promise.resolve(false)
+  const terminate = () => {
+    if (exited || terminated) return
+    // Set before invoking the provider: it may throw, reject, or re-enter.
+    terminated = true
+    try {
+      const result = handle.terminate()
+      // Although the Host contract returns void, tolerate provider thenables.
+      void Promise.resolve(result).catch(() => {})
+    } catch {
+      // The direct child may already be gone, or provider termination may fail.
     }
-    const timer = setInterval(pump, 20)
-    void handle.done.finally(() => {
-      clearInterval(timer)
-      pump()
-    })
+  }
+  try {
+    if (typeof handle.stdin?.on === 'function') {
+      // A child can exit or crash while the host still has an in-flight reply;
+      // handling stream errors keeps async write EPIPE from killing the host.
+      handle.stdin.on('error', () => { stdinBroken = true })
+      handle.stdin.on('close', () => { stdinBroken = true })
+    }
+
+    if (handle.stdout !== undefined) {
+      handle.stdout.on('error', () => {})
+      handle.stdout.on('data', (chunk) => feed(chunk))
+      if (typeof handle.stdout.setEncoding === 'function') handle.stdout.setEncoding('utf8')
+    } else if (handle.collected?.stdout !== undefined) {
+      // Fallback for a provider that only exposes the offset reader.
+      let offset = 0
+      const pump = () => {
+        const read = handle.collected.stdout.readFrom(offset)
+        if (read.text === '') return
+        offset = read.nextOffset
+        feed(read.text)
+      }
+      const timer = setInterval(pump, 20)
+      // A never-settling provider must not pin the host process on a poll loop.
+      timer.unref?.()
+      // A detached `done.finally(...)` creates a rejecting child Promise when
+      // done rejects. Use the observed completion and consume pump failures too.
+      void completion.then(() => {
+        clearInterval(timer)
+        pump()
+      }).catch(() => {})
+    }
+  } catch (error) {
+    // The provider already created an owned process, and the caller has no
+    // handle to stop it: terminate before surfacing the wiring failure.
+    terminate()
+    throw error
   }
 
   return {
@@ -262,12 +303,64 @@ export function createChildProcess({ subprocess, cwd, signal, execPath = process
       const outcome = await handle.done
       return outcome.exitCode
     },
-    terminate() {
-      try {
-        handle.terminate()
-      } catch {
-        // already gone
-      }
+    terminate,
+    close({ graceMs = 500 } = {}) {
+      // Concurrent callers share one shutdown and one deadline.
+      if (closePromise !== undefined) return closePromise
+      let resolveClose
+      closePromise = new Promise((resolve) => { resolveClose = resolve })
+      void (async () => {
+        const stream = handle.stdin
+        if (!stdinBroken && stream !== undefined && stream !== null
+          && stream.destroyed !== true && stream.writableEnded !== true
+          && stream.writableFinished !== true && stream.writable !== false
+          && typeof stream.end === 'function') {
+          // Block sends immediately, including while end() flushes buffered data.
+          stdinBroken = true
+          try {
+            stream.end()
+          } catch {
+            // Synchronous end errors, like asynchronous EPIPE, are best effort.
+          }
+        }
+        if (exited) return
+
+        let timer
+        let controller
+        try {
+          const deadline = new Promise((resolve) => {
+            timer = setTimeout(() => resolve('timeout'), graceMs)
+            // A pending grace period alone must not hold the host process open.
+            timer.unref?.()
+          })
+          const outcome = await Promise.race([
+            deadline,
+            completion.then(async (didExit) => {
+              if (didExit) return 'exit'
+              // A rejected `done` is not an exit. An explicit positive
+              // waitForExit result is the only independent confirmation; any
+              // other answer keeps waiting until the deadline.
+              if (typeof handle.waitForExit === 'function') {
+                controller = new AbortController()
+                try {
+                  if (await handle.waitForExit(controller.signal) === true) {
+                    exited = true
+                    return 'exit'
+                  }
+                } catch {
+                  // Failed observation is not proof of exit either.
+                }
+              }
+              return deadline
+            }),
+          ])
+          if (outcome === 'timeout' && !exited) terminate()
+        } finally {
+          if (timer !== undefined) clearTimeout(timer)
+          controller?.abort()
+        }
+      })().then(resolveClose, resolveClose)
+      return closePromise
     },
   }
 }

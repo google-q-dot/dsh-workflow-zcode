@@ -98,7 +98,7 @@ export function worldOperation(world, op, args) {
  * @param {object} input.artifacts the artifact publisher
  * @param {AbortSignal} [input.signal]
  * @param {(event: object) => void} [input.onEvent] live observers (the panel)
- * @returns {Promise<{ status: string, value: unknown, error?: object, artifacts: object[], reports: object[], durationMs: number }>}
+ * @returns {Promise<{ status: string, value: unknown, error?: object, artifacts: object[], reports: object[], durationMs: number, childReportedComplete: boolean }>}
  */
 export async function executeRun({
   journal,
@@ -603,16 +603,42 @@ export async function executeRun({
   /** Timers that must be cleared however the run ends. */
   const watchdogs = []
 
-  const outcome = await new Promise((resolve) => {
+  /**
+   * Whether the child itself reported a result.
+   *
+   * Internal only: the caller's runtime uses it to choose `close` over `kill`
+   * for a run that ended the way the protocol defines. Cancellation, the exit
+   * watcher and the watchdog all settle without the child's word, so they leave
+   * this false.
+   */
+  let childReportedComplete = false
+  /** The first settlement wins; `finishOnce` closes this over for good. */
+  let terminal = null
+  /** The exit observation, kept so a settle can drain its rejection first. */
+  let exiting = null
+
+  await new Promise((resolve) => {
     const finishOnce = (status, extra) => {
       if (done) return
       done = true
-      for (const clear of watchdogs) clear()
+      terminal = { status, extra }
+      for (const clear of watchdogs.splice(0)) clear()
       if (signal !== undefined) signal.removeEventListener('abort', onAbort)
-      resolve({ status, extra })
+      // Resolve from a fresh task: a synchronous `terminate()` can re-enter this
+      // executor through `onMessage`, and every promise must have been sent back
+      // to the event loop before the outcome is observed.
+      setImmediate(() => {
+        // An exit rejection after the run settled is data, not a reason to leave
+        // the process with an unhandled rejection.
+        void exiting?.catch(() => {})
+        resolve()
+      })
     }
 
+    /** The cancellation path. It claims the outcome BEFORE writing to a dead pipe. */
     const onAbort = () => {
+      if (done) return
+      finishOnce(RUN_STATUS.cancelled, { error: { message: 'the run was cancelled', code: 'cancelled' } })
       try {
         child.send({ kind: 'cancel', reason: 'the calling tool step was cancelled' })
       } catch {
@@ -623,16 +649,67 @@ export async function executeRun({
       } catch {
         // nothing left to stop
       }
-      finishOnce(RUN_STATUS.cancelled, { error: { message: 'the run was cancelled', code: 'cancelled' } })
     }
-    if (signal?.aborted === true) onAbort()
-    else signal?.addEventListener('abort', onAbort)
+
+    // A child that dies without a completion message must still settle the run.
+    // Exit rejections (EPIPE from a dead stdin, or a runtime that rejects the
+    // wait) are data here, never an unhandled rejection: "completed" wins if the
+    // child already reported it, and otherwise the run ends with `child_exited`.
+    const onExit = (code) => {
+      if (done) return
+      const detail = code instanceof Error
+        ? `the workflow process exit could not be observed: ${code.message}`
+        : `the workflow process exited without reporting a result (exit code ${String(code)})`
+      finishOnce(RUN_STATUS.failed, {
+        error: {
+          name: 'WorkflowError',
+          message: detail,
+          code: 'child_exited',
+        },
+      })
+    }
+
+    /** Observe the exit channel; false means it failed synchronously. */
+    const observeExit = () => {
+      try {
+        // A synchronous throw from waitForExit means the exit channel itself is
+        // unavailable; that must settle the run instead of escaping executeRun.
+        exiting = Promise.resolve(child.waitForExit())
+      } catch (error) {
+        onExit(error)
+        return false
+      }
+      void exiting.then(onExit, onExit).catch(() => {
+      // A throwing settlement observer must not become an unhandled rejection.
+    })
+      return true
+    }
+
+    if (signal?.aborted === true) {
+      // Cancellation wins even when the child has already exited: a cancelled
+      // run must not start the child or leave a watchdog behind.
+      onAbort()
+      observeExit()
+      return
+    }
+
+    if (!observeExit()) return
+
+    signal?.addEventListener('abort', onAbort)
+    // Cover an abort that landed between the check above and the subscription:
+    // an already-aborted run must still not start the child or arm a watchdog.
+    if (signal?.aborted === true) {
+      onAbort()
+      return
+    }
 
     child.onMessage((message) => {
       if (done) return
       for (const clear of watchdogs.splice(0)) clear()
       if (message.kind === 'request') {
-        void handleRequest(message)
+        // `handleRequest` rejects when the reply pipe itself is gone. That is a
+        // dead child, not a caller error, so it must be contained here.
+        void handleRequest(message).catch(() => {})
         return
       }
       if (message.kind === 'event') {
@@ -650,6 +727,7 @@ export async function executeRun({
         return
       }
       if (message.kind === 'complete') {
+        childReportedComplete = true
         if (message.ok === true) {
           finishOnce(RUN_STATUS.completed, { value: message.value })
           return
@@ -661,18 +739,6 @@ export async function executeRun({
       if (message.kind === 'protocol-error') {
         finishOnce(RUN_STATUS.failed, { error: { message: String(message.reason ?? 'protocol error') } })
       }
-    })
-
-    // A child that dies without a completion message must still settle the run.
-    void child.waitForExit().then((code) => {
-      if (done) return
-      finishOnce(RUN_STATUS.failed, {
-        error: {
-          name: 'WorkflowError',
-          message: `the workflow process exited without reporting a result (exit code ${String(code)})`,
-          code: 'child_exited',
-        },
-      })
     })
 
     // Watchdog: a sandbox that never speaks is a wiring fault, and hanging on it
@@ -690,6 +756,9 @@ export async function executeRun({
     watchdogs.push(clearWatchdog)
 
     abortWith = (error) => {
+      if (done) return
+      // Like cancellation, this claims the outcome before touching the child.
+      finishOnce(RUN_STATUS.failed, { error })
       try {
         child.send({ kind: 'cancel', reason: 'the replay diverged' })
       } catch {
@@ -700,7 +769,6 @@ export async function executeRun({
       } catch {
         // nothing left to stop
       }
-      finishOnce(RUN_STATUS.failed, { error })
     }
 
     try {
@@ -724,6 +792,8 @@ export async function executeRun({
     }
   })
 
+  if (terminal === null) throw new Error('run service: the run settled without an outcome')
+
   // Disposal runs on EVERY path — completion, failure, cancellation — before
   // the run is settled. A live `AgentHandle` left behind holds a session write
   // lock, so leaking one would block the next run on that Session.
@@ -738,6 +808,8 @@ export async function executeRun({
   } catch {
     // best effort: settlement still records the real outcome
   }
-  const settled = settle(outcome.status, outcome.extra)
-  return { ...settled, agentsStarted, cachedNodes }
+  const settled = settle(terminal.status, terminal.extra)
+  // `childReportedComplete` is internal: the caller's runtime uses it to choose
+  // `close` over `kill` for a run the child reported on itself.
+  return { ...settled, agentsStarted, cachedNodes, childReportedComplete }
 }
