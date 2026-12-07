@@ -12,7 +12,9 @@
  * `dwf_*` tables the origin has. `dwf_artifact` is ours: the origin keeps
  * artifacts as `kind='artifact'` nodes plus a pointer, which cannot express
  * versions, a `primary` flag or a preview, so a run's deliverables get their
- * own table here.
+ * own table here. `dwf_question` is ours too: a workflow that asks the user
+ * something must keep that question, its answer and who answered it across a
+ * host restart, which a node row cannot do on its own.
  *
  * @module dsh-workflow-zcode/engine/journal
  */
@@ -54,6 +56,13 @@ export const ARTIFACT_KIND = Object.freeze({
   metrics: 'metrics',
   board: 'board',
   chart: 'chart',
+})
+
+/** Question lifecycle. `pending` is the only state that can still move. */
+export const QUESTION_STATUS = Object.freeze({
+  pending: 'pending',
+  answered: 'answered',
+  cancelled: 'cancelled',
 })
 
 const SCHEMA = `
@@ -168,6 +177,26 @@ CREATE TABLE IF NOT EXISTS dwf_event (
 );
 CREATE INDEX IF NOT EXISTS dwf_event_run ON dwf_event(run_id, sequence);
 
+CREATE TABLE IF NOT EXISTS dwf_question (
+  request_id text primary key,
+  run_id text not null references dwf_run(id) on delete cascade,
+  parent_session_id text,
+  actor_site_id text,
+  actor_ordinal integer,
+  actor_name text,
+  child_session_id text,
+  question_json text not null,
+  context_json text,
+  options_json text,
+  status text not null check(status in ('pending','answered','cancelled')),
+  answer_json text,
+  answered_by text,
+  reason text,
+  time_created integer not null,
+  time_updated integer not null
+);
+CREATE INDEX IF NOT EXISTS dwf_question_run ON dwf_question(run_id, status);
+
 CREATE TABLE IF NOT EXISTS dwf_session_policy (
   session_id text primary key,
   auto_approve integer not null default 0,
@@ -268,16 +297,62 @@ function ensureColumn(db, table, column, definition) {
   if (columns.some((entry) => entry.name === column)) return
   db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)
 }
-/** Whether a lease token's owning process still exists. */
-function leaseOwnerAlive(token) {
+
+/**
+ * Classify a lease token's owner without ever signalling it.
+ *
+ * Tokens are `<pid>:<nonce>`. `self` means the lease claims this process; it
+ * is NOT proof that this journal instance owns it, because a plugin can be
+ * reloaded in place, so a self-owned lease is still a live owner to respect.
+ * `unknown` means the token has no readable pid: a legacy placeholder. It is
+ * not evidence of a live process, but it is not proof of death either, so
+ * callers keep their old cautious behaviour for it.
+ *
+ * @param {string} token
+ * @returns {'self'|'alive'|'dead'|'unknown'}
+ */
+function leaseOwnerState(token) {
   const pid = Number.parseInt(String(token).split(':')[0], 10)
-  if (!Number.isSafeInteger(pid) || pid <= 0) return true // unknown owner: never steal
+  if (!Number.isSafeInteger(pid) || pid <= 0) return 'unknown'
+  if (pid === process.pid) return 'self'
   try {
     process.kill(pid, 0)
-    return true
+    return 'alive'
   } catch (error) {
-    return error?.code === 'EPERM'
+    return error?.code === 'EPERM' ? 'alive' : 'dead'
   }
+}
+
+/**
+ * Run `fn` inside one SQLite write transaction.
+ *
+ * `BEGIN IMMEDIATE` takes the write lock up front, so a read followed by a
+ * conditional write cannot be interleaved by another journal connection.
+ * Every failure rolls back, including the `throw` a caller uses to reject a
+ * state it will not transition.
+ *
+ * @template T
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {() => T} fn
+ * @returns {T}
+ */
+function inTransaction(db, fn) {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const value = fn()
+    db.exec('COMMIT')
+    return value
+  } catch (error) {
+    try { db.exec('ROLLBACK') } catch { /* rollback is best effort */ }
+    throw error
+  }
+}
+
+/** An Error a caller can branch on without parsing a message. */
+function questionError(code, message) {
+  const error = new Error(message)
+  error.code = code
+  return error
 }
 
 const json = (value) => (value === undefined ? null : JSON.stringify(value))
@@ -288,6 +363,17 @@ const parse = (text) => {
   } catch {
     return undefined
   }
+}
+
+/** A nullable JSON column: absent stays `null` rather than becoming undefined. */
+const parseNullable = (text) => (text === null || text === undefined ? null : parse(text) ?? null)
+
+/** Require a non-empty string argument, naming the parameter in the error. */
+function requireText(value, name) {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new TypeError(`${name} must be a non-empty string`)
+  }
+  return value
 }
 
 /**
@@ -304,6 +390,9 @@ export function openJournal({ file = ':memory:', artifactStore } = {}) {
   const db = new DatabaseSync(file)
   db.exec('PRAGMA journal_mode = WAL')
   db.exec('PRAGMA foreign_keys = ON')
+  // Two journal handles can exist in one process (a reload, tests): a writer
+  // waits briefly for the other instead of failing the caller with SQLITE_BUSY.
+  db.exec('PRAGMA busy_timeout = 5000')
   db.exec(SCHEMA)
   // A journal written by an earlier build lacks the resume/version columns; add
   // them in place so an upgrade never requires deleting a user's run history.
@@ -392,15 +481,37 @@ export function openJournal({ file = ':memory:', artifactStore } = {}) {
       'SELECT * FROM dwf_artifact_version WHERE run_id = ? AND artifact_id = ? ORDER BY version',
     ),
     listArtifacts: db.prepare('SELECT * FROM dwf_artifact WHERE run_id = ? ORDER BY id'),
-    nextSequence: db.prepare(
-      'SELECT coalesce(max(sequence) + 1, 0) AS next FROM dwf_event WHERE run_id = ?',
-    ),
-    insertEvent: db.prepare(
-      'INSERT INTO dwf_event (run_id, sequence, type, payload_json, time_created) VALUES (?,?,?,?,?)',
-    ),
+    // `sequence` is computed inside the INSERT so appending an event is one
+    // statement: two writers cannot read the same "next" value. Inside a
+    // question transaction the write lock makes the numbering strict anyway.
+    insertEvent: db.prepare(`INSERT INTO dwf_event (run_id, sequence, type, payload_json, time_created)
+      SELECT ?, coalesce(max(sequence) + 1, 0), ?, ?, ? FROM dwf_event WHERE run_id = ?
+      RETURNING sequence`),
     listEvents: db.prepare(
       'SELECT * FROM dwf_event WHERE run_id = ? AND sequence >= ? ORDER BY sequence LIMIT ?',
     ),
+    insertQuestion: db.prepare(`INSERT INTO dwf_question
+      (request_id, run_id, parent_session_id, actor_site_id, actor_ordinal, actor_name,
+       child_session_id, question_json, context_json, options_json, status, answer_json,
+       answered_by, reason, time_created, time_updated)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
+    selectQuestion: db.prepare('SELECT * FROM dwf_question WHERE request_id = ?'),
+    listQuestions: db.prepare(
+      'SELECT * FROM dwf_question WHERE run_id = ? ORDER BY time_created, request_id',
+    ),
+    listPendingQuestions: db.prepare(
+      "SELECT * FROM dwf_question WHERE run_id = ? AND status = 'pending' ORDER BY time_created, request_id",
+    ),
+    listOrphanPendingQuestions: db.prepare(`SELECT q.* FROM dwf_question q
+      JOIN dwf_run r ON r.id = q.run_id
+      WHERE q.status = 'pending' AND r.status IN ('completed','failed','cancelled')
+      ORDER BY q.time_created, q.request_id`),
+    answerQuestion: db.prepare(`UPDATE dwf_question
+      SET status = 'answered', answer_json = ?, answered_by = ?, time_updated = ?
+      WHERE request_id = ? AND run_id = ? AND status = 'pending'`),
+    cancelQuestion: db.prepare(`UPDATE dwf_question
+      SET status = 'cancelled', reason = ?, time_updated = ?
+      WHERE request_id = ? AND run_id = ? AND status = 'pending'`),
     selectSessionPolicy: db.prepare(
       'SELECT auto_approve FROM dwf_session_policy WHERE session_id = ?',
     ),
@@ -507,6 +618,26 @@ export function openJournal({ file = ':memory:', artifactStore } = {}) {
     primary: row.primary_flag === 1,
     itemCount: row.item_count,
     body: row.body,
+  })
+
+  const mapQuestion = (row) => ({
+    requestId: row.request_id,
+    runId: row.run_id,
+    parentSessionId: row.parent_session_id,
+    actorSiteId: row.actor_site_id,
+    actorOrdinal: row.actor_ordinal,
+    actorName: row.actor_name,
+    childSessionId: row.child_session_id,
+    question: parseNullable(row.question_json),
+    context: parseNullable(row.context_json),
+    options: parseNullable(row.options_json),
+    status: row.status,
+    answer: parseNullable(row.answer_json),
+    // An explicit string, never coerced: `answeredBy` says who acted.
+    answeredBy: row.answered_by,
+    reason: row.reason ?? null,
+    timeCreated: row.time_created,
+    timeUpdated: row.time_updated,
   })
 
   const api = {
@@ -774,19 +905,33 @@ export function openJournal({ file = ':memory:', artifactStore } = {}) {
      * never be resumed, so on startup every such run (and its running nodes) is
      * settled as `failed` with `code: 'host_restart'`. A `run-settled` event is
      * appended for the same reason a normal failure records one.
+     *
+     * A run whose run lease is owned by a process that is still alive — this
+     * process included, since a plugin reload can create a second journal
+     * instance in the same PID — is NOT settled: the owner may still be
+     * driving it. Only dead owners, legacy tokens with no readable PID, and
+     * unowned rows are reconciled.
+     *
+     * Pending questions on runs that are now terminal are converged to
+     * `cancelled` in the same pass: their waiter died with the old host, so an
+     * answer could never be delivered. The count is exposed as a
+     * non-enumerable `questions` property so the long-standing
+     * `{ runs, nodes }` shape stays intact for existing callers.
      */
     reconcileInterruptedRuns({ code = 'host_restart', reason = 'the host stopped before this run finished; it can be resumed' } = {}) {
       if (closed) return { runs: 0, nodes: 0 }
       const live = statements.listLiveRuns.all()
       const leases = new Map(statements.listRunLeases.all().map((lease) => [lease.run_id, lease.owner_token]))
       let nodes = 0
+      let settledRuns = 0
       for (const row of live) {
         const ownerToken = leases.get(row.id)
         if (ownerToken !== undefined) {
-          const pid = Number.parseInt(String(ownerToken).split(':')[0], 10)
-          // A run owned by another LIVE host process keeps running; only this
-          // process's own lost runs, dead owners, or unowned rows are settled.
-          if (Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid && leaseOwnerAlive(ownerToken)) continue
+          const owner = leaseOwnerState(ownerToken)
+          // A live owner — another host process, or another journal instance in
+          // this very process — keeps its run. Never settle work that may still
+          // be executing.
+          if (owner === 'alive' || owner === 'self') continue
         }
         const at = now()
         const failure = json({ code, message: reason })
@@ -794,8 +939,12 @@ export function openJournal({ file = ':memory:', artifactStore } = {}) {
         nodes += Number(changed?.changes ?? 0)
         statements.setRunStatus.run('failed', null, failure, 0, at, row.id)
         this.appendEvent(row.id, 'run-settled', { status: 'failed', error: reason, code, reconciled: true })
+        settledRuns += 1
       }
-      return { runs: live.length, nodes }
+      const questions = this.reconcilePendingQuestions({ reason: 'run_settled' })
+      const result = { runs: settledRuns, nodes }
+      Object.defineProperty(result, 'questions', { value: questions.length, enumerable: false })
+      return result
     },
 
     putActor({ runId, siteId, ordinal, name, persona, resolvedModel, sessionId, tokens = 0 }) {
@@ -870,36 +1019,33 @@ export function openJournal({ file = ':memory:', artifactStore } = {}) {
     },
 
     /**
-     * Take the run lease, replacing a lease left by a settled attempt. A live
-     * non-terminal run held by another token is never stolen.
+     * Take the run lease, replacing a lease left by a dead attempt.
+     *
+     * A lease belonging to a LIVE process is never stolen, even when the run
+     * row already says terminal: the owner might still be finishing its
+     * cleanup, and two hosts writing the same run's rows is exactly what the
+     * lease exists to prevent. "Live" includes this very PID, because a plugin
+     * reload can leave a sibling journal instance still holding the lease.
+     * Only a dead PID, or a legacy token with no readable PID on an already
+     * settled run, is reclaimable.
      */
     takeRunLease(runId, token) {
-      db.exec('BEGIN IMMEDIATE')
-      try {
+      return inTransaction(db, () => {
         const row = statements.selectRunLease.get(runId)
-        if (row !== undefined && row.owner_token === token) {
-          db.exec('COMMIT')
-          return true
-        }
+        if (row !== undefined && row.owner_token === token) return true
         if (row !== undefined) {
           const run = statements.selectRun.get(runId)
           const settled = run !== undefined && PRUNABLE_STATUS.has(run.status)
-          // A lease whose owning process is gone is stale even if its row was
-          // left saying `running` (a crashed host). A live owner is never
-          // pre-empted, whatever the row says.
-          if (!settled && leaseOwnerAlive(row.owner_token)) {
-            db.exec('ROLLBACK')
-            return false
-          }
+          const owner = leaseOwnerState(row.owner_token)
+          if (owner === 'alive' || owner === 'self') return false
+          // Legacy tokens carry no PID: keep the old rule and only clear them
+          // when the run is settled. A dead PID is safely reclaimable always.
+          if (owner === 'unknown' && !settled) return false
           db.prepare('DELETE FROM dwf_run_lease WHERE run_id = ?').run(runId)
         }
         statements.insertRunLease.run(runId, token, now())
-        db.exec('COMMIT')
         return true
-      } catch (error) {
-        try { db.exec('ROLLBACK') } catch { /* rollback is best effort */ }
-        throw error
-      }
+      })
     },
 
     getRunLease(runId) {
@@ -1016,6 +1162,200 @@ export function openJournal({ file = ':memory:', artifactStore } = {}) {
       }))
     },
 
+    /**
+     * Record a question a run is waiting on.
+     *
+     * The run must still be `running` and the caller must name its owning
+     * Session: a question inserted for an already settled run could never be
+     * answered, and one inserted under a foreign Session would leak into
+     * another Session's panel. Both checks and the insert share one write
+     * transaction, so a concurrent settle cannot slip in between them.
+     *
+     * @param {object} row
+     * @param {string} row.requestId stable id the answer will quote.
+     * @param {string} row.runId owning run.
+     * @param {string|null} [row.parentSessionId] the run's Session.
+     * @param {string|null} [row.actorSiteId] actor that asked.
+     * @param {number|null} [row.actorOrdinal] actor instance.
+     * @param {string|null} [row.actorName] display name.
+     * @param {string|null} [row.childSessionId] subagent Session that asked.
+     * @param {string} row.question non-empty question text.
+     * @param {unknown} [row.context] structured context, stored as JSON.
+     * @param {unknown} [row.options] offered choices, stored as JSON.
+     * @returns {object} the stored question, `status: 'pending'`.
+     * @throws {Error & { code: string }} `question_run_not_running`,
+     *   `question_parent_mismatch` or `question_duplicate_request`.
+     */
+    createQuestion(row = {}) {
+      const requestId = requireText(row.requestId, 'createQuestion: requestId')
+      const runId = requireText(row.runId, 'createQuestion: runId')
+      const question = requireText(row.question, 'createQuestion: question')
+      const actorOrdinal = row.actorOrdinal ?? null
+      if (actorOrdinal !== null && !Number.isSafeInteger(actorOrdinal)) {
+        throw new TypeError('createQuestion: actorOrdinal must be a safe integer or null')
+      }
+      return inTransaction(db, () => {
+        const run = statements.selectRun.get(runId)
+        if (run === undefined || run.status !== RUN_STATUS.running) {
+          throw questionError(
+            'question_run_not_running',
+            `createQuestion: run ${runId} is not running (status ${run?.status ?? 'missing'})`,
+          )
+        }
+        const parentSessionId = row.parentSessionId ?? null
+        if (parentSessionId !== (run.parent_session_id ?? null)) {
+          throw questionError(
+            'question_parent_mismatch',
+            `createQuestion: parentSessionId does not own run ${runId}`,
+          )
+        }
+        // The unique primary key is the real guard; this gives a caller a typed
+        // error instead of a raw SQLITE_CONSTRAINT message.
+        if (statements.selectQuestion.get(requestId) !== undefined) {
+          throw questionError(
+            'question_duplicate_request',
+            `createQuestion: request ${requestId} already exists`,
+          )
+        }
+        const at = now()
+        statements.insertQuestion.run(
+          requestId, runId, parentSessionId, row.actorSiteId ?? null, actorOrdinal,
+          row.actorName ?? null, row.childSessionId ?? null, json(question),
+          json(row.context), json(row.options), QUESTION_STATUS.pending, null, null, null, at, at,
+        )
+        const created = this.getQuestion(requestId)
+        this.appendEvent(runId, 'question-asked', created)
+        return created
+      })
+    },
+
+    /** One stored question, or undefined. */
+    getQuestion(requestId) {
+      if (typeof requestId !== 'string' || requestId === '') return undefined
+      const row = statements.selectQuestion.get(requestId)
+      return row === undefined ? undefined : mapQuestion(row)
+    },
+
+    /** Every question a run ever asked, unanswered ones included, oldest first. */
+    listQuestions(runId) {
+      if (typeof runId !== 'string' || runId === '') return []
+      return statements.listQuestions.all(runId).map(mapQuestion)
+    },
+
+    /**
+     * Answer a pending question — atomically.
+     *
+     * The UPDATE is conditional on `status = 'pending'` and on the run still
+     * running, so two racing answers cannot both win: exactly one call gets the
+     * row back, the other gets `undefined`. The `question-answered` event is
+     * appended in the same transaction, so a crash can never persist an answer
+     * without the trace that wakes the waiting coordinator, nor the reverse.
+     *
+     * @param {string} requestId
+     * @param {string} runId
+     * @param {unknown} answer stored as JSON
+     * @param {string} answeredBy who answered
+     * @returns {object|undefined} the updated question, or undefined when this
+     *   call lost the race / the run is gone or no longer running.
+     */
+    answerQuestion(requestId, runId, answer, answeredBy) {
+      const id = requireText(requestId, 'answerQuestion: requestId')
+      const run = requireText(runId, 'answerQuestion: runId')
+      const by = requireText(answeredBy, 'answerQuestion: answeredBy')
+      return inTransaction(db, () => {
+        const runRow = statements.selectRun.get(run)
+        if (runRow === undefined || runRow.status !== RUN_STATUS.running) return undefined
+        const changed = statements.answerQuestion.run(json(answer), by, now(), id, run)
+        if (Number(changed?.changes ?? 0) === 0) return undefined
+        const updated = this.getQuestion(id)
+        this.appendEvent(run, 'question-answered', updated)
+        return updated
+      })
+    },
+
+    /**
+     * Cancel one pending question with the same single-winner rules as an
+     * answer. Cancelling does not require the run to be running: a cancelled
+     * run still needs its outstanding questions to leave `pending`.
+     *
+     * @param {string} requestId
+     * @param {string} runId
+     * @param {string|null} [reason]
+     * @returns {object|undefined}
+     */
+    cancelQuestion(requestId, runId, reason = null) {
+      const id = requireText(requestId, 'cancelQuestion: requestId')
+      const run = requireText(runId, 'cancelQuestion: runId')
+      if (reason !== null && reason !== undefined && typeof reason !== 'string') {
+        throw new TypeError('cancelQuestion: reason must be a string or null')
+      }
+      return inTransaction(db, () => {
+        const changed = statements.cancelQuestion.run(reason ?? null, now(), id, run)
+        if (Number(changed?.changes ?? 0) === 0) return undefined
+        const updated = this.getQuestion(id)
+        this.appendEvent(run, 'question-cancelled', updated)
+        return updated
+      })
+    },
+
+    /**
+     * Cancel every pending question of one run in one transaction.
+     *
+     * Returns the records that actually moved, and only those: a question that
+     * was answered concurrently is not in the list, so a caller can report
+     * exactly what it cancelled. One event per record, in the same commit.
+     *
+     * @param {string} runId
+     * @param {string|null} [reason]
+     * @returns {object[]}
+     */
+    cancelPendingQuestions(runId, reason = null) {
+      const run = requireText(runId, 'cancelPendingQuestions: runId')
+      if (reason !== null && reason !== undefined && typeof reason !== 'string') {
+        throw new TypeError('cancelPendingQuestions: reason must be a string or null')
+      }
+      return inTransaction(db, () => {
+        const pending = statements.listPendingQuestions.all(run)
+        const cancelled = []
+        for (const row of pending) {
+          const changed = statements.cancelQuestion.run(reason ?? null, now(), row.request_id, run)
+          if (Number(changed?.changes ?? 0) === 0) continue
+          const updated = this.getQuestion(row.request_id)
+          this.appendEvent(run, 'question-cancelled', updated)
+          cancelled.push(updated)
+        }
+        return cancelled
+      })
+    },
+
+    /**
+     * Converge questions whose run can no longer answer.
+     *
+     * A settled run can only be reopened by a resume, and that resume does not
+     * carry the old question's in-memory waiter. Leaving the row `pending`
+     * would show a permanent prompt and could accept an answer nobody will
+     * ever read, so every pending question on a terminal run is cancelled.
+     * This is idempotent: a second call finds no pending rows.
+     *
+     * @param {object} [options]
+     * @param {string} [options.reason]
+     * @returns {object[]} records cancelled by this call.
+     */
+    reconcilePendingQuestions({ reason = 'run_settled' } = {}) {
+      return inTransaction(db, () => {
+        const orphans = statements.listOrphanPendingQuestions.all()
+        const cancelled = []
+        for (const row of orphans) {
+          const changed = statements.cancelQuestion.run(reason, now(), row.request_id, row.run_id)
+          if (Number(changed?.changes ?? 0) === 0) continue
+          const updated = this.getQuestion(row.request_id)
+          this.appendEvent(row.run_id, 'question-cancelled', updated)
+          cancelled.push(updated)
+        }
+        return cancelled
+      })
+    },
+
     /** Events of one type, so durable state can be rebuilt after a restart. */
     listEventsOfType(runId, type, { limit = 500 } = {}) {
       return this.listEvents(runId, { limit }).filter((event) => event.type === type)
@@ -1023,10 +1363,11 @@ export function openJournal({ file = ':memory:', artifactStore } = {}) {
 
     /** Append one event; the sequence is per run and starts at 0. */
     appendEvent(runId, type, payload) {
-      const { next } = statements.nextSequence.get(runId)
-      const sequence = Number(next ?? 0)
-      statements.insertEvent.run(runId, sequence, type, JSON.stringify(payload ?? null), now())
-      return sequence
+      // One statement computes the next sequence and returns it: two writers
+      // cannot read the same "next" value, and the caller still learns the
+      // sequence it was assigned.
+      const row = statements.insertEvent.get(runId, type, JSON.stringify(payload ?? null), now(), runId)
+      return row === undefined ? undefined : Number(row.sequence)
     },
 
     listEvents(runId, { afterSequence = 0, limit = 500 } = {}) {
@@ -1072,6 +1413,7 @@ export function openJournal({ file = ':memory:', artifactStore } = {}) {
   const LIST_METHODS = new Set([
     'listRuns', 'listActors', 'listNodes', 'listArtifacts', 'listArtifactVersions',
     'listEvents', 'listEventsOfType', 'listLiveRuns',
+    'listQuestions', 'cancelPendingQuestions', 'reconcilePendingQuestions',
   ])
 
   return new Proxy(api, {

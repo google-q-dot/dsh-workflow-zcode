@@ -282,6 +282,7 @@ export async function executeRun({
         const actorSiteId = message.actorSiteId ?? 'actor#1'
         const actorOrdinal = actorOrdinals.get(actorSiteId) ?? nextActorOrdinal(actorSiteId)
         await actors.close({ siteId: actorSiteId, ordinal: actorOrdinal })
+        if (done) return
         record('actor-closed', { siteId: actorSiteId })
         emit({ type: 'actor-closed', siteId: actorSiteId })
         reply({ ok: true, value: null })
@@ -370,6 +371,7 @@ export async function executeRun({
             instructions: message.instructions,
             schema: message.schema,
           })
+          if (done) return
           syncActors()
           journal.putNode({
             runId,
@@ -393,6 +395,7 @@ export async function executeRun({
           emit({ type: 'node-end', siteId, ordinal, ok: true })
           reply({ ok: true, value })
         } catch (error) {
+          if (done) return
           syncActors()
           journal.putNode({
             runId,
@@ -452,6 +455,7 @@ export async function executeRun({
         emit({ type: 'node-start', siteId, ordinal, kind, phase, op })
         try {
           const value = await worldOperation(world, op, message.args)
+          if (done) return
           journal.putNode({
             runId, siteId, ordinal, kind,
             inputHash: input.hash, input: input.stored,
@@ -462,6 +466,7 @@ export async function executeRun({
           emit({ type: 'node-end', siteId, ordinal, ok: true })
           reply({ ok: true, value })
         } catch (error) {
+          if (done) return
           const shaped = { message: error instanceof Error ? error.message : String(error), code: error?.code }
           journal.putNode({
             runId, siteId, ordinal, kind,
@@ -509,6 +514,7 @@ export async function executeRun({
             artifacts.declare(message.op, message.artifactId, message.args[0])
             value = undefined
           }
+          if (done) return
           journal.putNode({
             runId, siteId, ordinal, kind: NODE_KIND.artifact,
             inputHash: input.hash, input: input.stored,
@@ -518,6 +524,7 @@ export async function executeRun({
           })
           reply({ ok: true, value: value === undefined ? null : value })
         } catch (error) {
+          if (done) return
           journal.putNode({
             runId, siteId, ordinal, kind: NODE_KIND.artifact,
             inputHash: input.hash, input: input.stored,

@@ -68,7 +68,12 @@ async function harness({ mode = 'complete', cwd = process.cwd() } = {}) {
   }
   apply(ctx, { journalFile: join(directory, 'runs.db'), confirmExecution: 'never', typeCheck: false })
   return {
-    execute: (signal) => tools.get('run_zcode_workflow').execute({ name: 'epipe', script: 'return 1' }, { agent: { id: 'sess-epipe' }, signal }),
+    // wait:true keeps the tool call synchronous: these checks assert the settled
+    // envelope and the child's teardown, which 0.3 would otherwise background.
+    execute: (signal) => tools.get('run_zcode_workflow').execute(
+      { name: 'epipe', script: 'return 1', wait: true },
+      { agent: { id: 'sess-epipe' }, signal },
+    ),
     spawned,
     counts: () => ({ terminateCount, endCount }),
     destroy: async () => {

@@ -11,3 +11,6 @@
         maxConcurrency: 13
         # '' or 'session' = follow the calling session's model.
         subagentModel: ''
+        # How a subagent's question wakes the parent: 'followup' (default) or
+        # 'steer' (only while the parent is running). Settlement always follows up.
+        questionDelivery: followup

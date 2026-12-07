@@ -3,7 +3,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useState, useEffect, useCallback } = React
+    const { useState, useEffect, useCallback, useRef } = React
 
     const PANEL_ID = 'zcode-workflow'
 
@@ -83,6 +83,18 @@ window.__ModuleLoader__.load({
       'panel.tokens': (text) => `${text} tokens`,
       'panel.source': (id) => `调整自 run ${id}`,
       'panel.resumedAt': (clock) => `上次续跑 ${clock}`,
+      'question.title': '子代理提问',
+      'question.pending': '待回答',
+      'question.answered': '已回复',
+      'question.cancelled': '已取消',
+      'question.expired': '已过期',
+      'question.unavailable': '当前问题不可回复',
+      'question.missingIdentity': '缺少运行、问题或所属会话标识，无法提交。',
+      'question.context': '上下文',
+      'question.input': '输入回复',
+      'question.submit': '提交回复',
+      'question.submitting': '提交中…',
+      'question.error': '提交失败',
       'guide.description': '查看 ZCode 工作流每次运行的阶段、子代理与结果',
       'status.completed': '已完成',
       'status.failed': '失败',
@@ -1586,6 +1598,122 @@ window.__ModuleLoader__.load({
       ].filter(Boolean))
     }
 
+    /* ------------------------------------------------------- user questions */
+
+    /** Keep answered history and pending-only projections without duplicating a request. */
+    function questionsOf(trace) {
+      const questions = Array.isArray(trace?.questions) ? trace.questions : []
+      const pending = Array.isArray(trace?.pendingQuestions) ? trace.pendingQuestions : []
+      const seen = new Set()
+      const result = []
+      for (const entry of [...questions, ...pending]) {
+        if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) continue
+        if (entry.runId !== undefined && entry.runId !== trace?.runId) continue
+        const id = typeof entry.requestId === 'string' && entry.requestId !== '' ? entry.requestId : undefined
+        if (id !== undefined && seen.has(id)) continue
+        if (id !== undefined) seen.add(id)
+        result.push(entry)
+      }
+      return result
+    }
+
+    /** How many questions still park a subagent, ignoring locally answered ones. */
+    function pendingQuestionCount(trace, answered) {
+      return questionsOf(trace).filter((question) => {
+        const status = question?.status ?? 'pending'
+        return status === 'pending' && answered?.[question.requestId] === undefined
+      }).length
+    }
+
+    /** One question owns its draft and its synchronous in-flight guard. */
+    function QuestionCard({ question, runId, sessionId, onReply }) {
+      const [draft, setDraft] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState(undefined)
+      const [submittedAnswer, setSubmittedAnswer] = useState(undefined)
+      const sending = useRef(false)
+      const serverStatus = question.status ?? 'pending'
+      // A successful reply stays answered while a poll is returning an older
+      // pending projection; a server-side cancellation remains authoritative.
+      const answered = serverStatus === 'answered' || (serverStatus === 'pending' && submittedAnswer !== undefined)
+      const pending = serverStatus === 'pending' && !answered
+      const identityAvailable = [runId, question.requestId, sessionId].every((value) => typeof value === 'string' && value !== '')
+      const options = Array.isArray(question.options) ? question.options.filter((option) => typeof option === 'string' && option !== '') : []
+      const status = answered ? zh['question.answered']
+        : serverStatus === 'cancelled' ? zh['question.cancelled']
+          : serverStatus === 'expired' ? zh['question.expired']
+            : pending ? zh['question.pending'] : zh['question.unavailable']
+      const submit = async (event) => {
+        event?.preventDefault?.()
+        if (sending.current || !pending || !identityAvailable || draft.trim() === '' || typeof onReply !== 'function') return
+        sending.current = true
+        setBusy(true)
+        setError(undefined)
+        try {
+          await onReply({ runId, requestId: question.requestId, sessionId, answer: draft })
+          setSubmittedAnswer(draft)
+        } catch (failure) {
+          setError(failure?.message ?? String(failure))
+        } finally {
+          sending.current = false
+          setBusy(false)
+        }
+      }
+      return h('div', {
+        style: { ...S.node, borderColor: pending ? T.warning : T.borderSoft, gap: 8 },
+        'data-testid': 'question-card', 'data-question-id': question.requestId,
+        'data-question-status': answered ? 'answered' : serverStatus,
+      }, [
+        h('div', { key: 'header', style: S.nodeHead }, [
+          h(Avatar, { key: 'avatar', name: question.actorName ?? zh['panel.anonymous'], size: 20 }),
+          h('strong', { key: 'actor', style: { ...S.nodeName, flex: 1 } }, question.actorName ?? zh['panel.anonymous']),
+          h('span', { key: 'status', style: { ...S.tag, color: answered ? T.success : (pending ? T.warning : T.labelTertiary) } }, status),
+        ]),
+        h('div', { key: 'question', style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 12.5 } }, question.question ?? ''),
+        typeof question.context === 'string' && question.context !== ''
+          ? h('div', { key: 'context' }, [
+            h('div', { key: 'label', style: S.label }, zh['question.context']),
+            h('div', { key: 'body', style: { ...S.body, fontFamily: 'inherit' } }, question.context),
+          ]) : null,
+        answered
+          ? h('div', { key: 'answer', style: { ...S.body, fontFamily: 'inherit', color: T.success }, 'data-testid': 'question-answer' },
+            typeof question.answer === 'string' ? question.answer : (submittedAnswer ?? ''))
+          : null,
+        pending ? h('form', { key: 'form', onSubmit: submit, style: { display: 'flex', flexDirection: 'column', gap: 7 } }, [
+          options.length > 0 ? h('div', { key: 'options', style: S.chipRow }, options.map((option, index) => h('button', {
+            key: `option:${index}`, type: 'button', className: 'dsh-wf-btn',
+            style: { ...S.button, ...(draft === option ? { borderColor: T.accent, color: T.accent } : {}) },
+            disabled: busy || !identityAvailable,
+            onClick: () => { setDraft(option); setError(undefined) },
+            'aria-pressed': draft === option, 'data-testid': 'question-option',
+          }, option))) : null,
+          h('textarea', {
+            key: 'input', rows: 2, value: draft, onChange: (event) => { setDraft(event.currentTarget.value); setError(undefined) },
+            disabled: busy || !identityAvailable, 'aria-label': zh['question.input'], 'data-testid': 'question-input',
+            style: { ...S.select, maxWidth: 'none', width: '100%', boxSizing: 'border-box', resize: 'vertical' },
+          }),
+          !identityAvailable ? h('div', { key: 'identity', style: S.error, role: 'alert' }, zh['question.missingIdentity']) : null,
+          error !== undefined ? h('div', { key: 'error', style: S.error, role: 'alert', 'data-testid': 'question-error' }, `${zh['question.error']}：${error}`) : null,
+          h('button', {
+            key: 'submit', type: 'submit', className: 'dsh-wf-btn',
+            style: { ...S.button, alignSelf: 'flex-end', background: T.accent, borderColor: T.accent, color: '#ffffff' },
+            disabled: busy || !identityAvailable || draft.trim() === '', 'data-testid': 'question-submit',
+          }, busy ? zh['question.submitting'] : zh['question.submit']),
+        ].filter(Boolean)) : null,
+      ].filter(Boolean))
+    }
+
+    function QuestionSection({ trace, sessionId, onReply }) {
+      const list = questionsOf(trace)
+      if (list.length === 0) return null
+      return h('section', { style: S.section, 'data-testid': 'question-section', 'aria-label': zh['question.title'] }, [
+        h('div', { key: 'title', style: S.sectionTitle }, `${zh['question.title']} ${list.length}`),
+        ...list.map((question, index) => h(QuestionCard, {
+          key: question.requestId ?? `unknown:${index}`, question, runId: trace.runId, sessionId, onReply,
+        })),
+      ])
+    }
+
     /* --------------------------------------------------------------- config */
 
     function ConfigDialog({ trace, sessionId, ctx, onClose, onApply, busy, error }) {
@@ -1978,12 +2106,13 @@ window.__ModuleLoader__.load({
       ].filter(Boolean))
     }
 
-    function RunDetail({ trace, ctx, sessionId, onCancel, onConfigure, onResume, onSelectRun, busy }) {
+    function RunDetail({ trace, ctx, sessionId, onCancel, onConfigure, onResume, onSelectRun, busy, onReply }) {
       const runKey = trace.runId ?? 'run'
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } }, [
         h(RunHeader, {
           key: `header:${runKey}`, trace, onCancel, onConfigure, onResume, onSelectRun, busy,
         }),
+        h(QuestionSection, { key: `questions:${runKey}`, trace, sessionId, onReply }),
         h(PhaseTimeline, {
           key: `timeline:${runKey}`, phases: trace.phases, traceNodes: trace.nodes, resolvedModel: trace.resolvedModel,
         }),
@@ -2017,10 +2146,23 @@ window.__ModuleLoader__.load({
       // Configuring a run is a conversation with the user: a rejection belongs
       // in the dialog they are looking at, not on the page behind it.
       const [configError, setConfigError] = useState(undefined)
+      // A question answered here must read as answered even while a poll still
+      // returns the older pending projection.
+      const [reply, setReply] = useState({})
       const [sessionAutoApprove, setSessionAutoApprove] = useState(false)
       // A full-page panel has no session of its own; the selected run's parent
-      // is then the identity the dialog and the request must use.
+      // is then the identity the dialog and the reply request must use.
       const dialogSessionId = effectiveSessionId(trace, sessionId)
+      // Replies and refreshes outlive a single render: the refs keep the
+      // committed answer authoritative across a concurrent poll, and stop a
+      // slow refresh from installing another run's trace.
+      const repliesRef = useRef({})
+      const traceRequestRef = useRef(0)
+      const pendingRepliesRef = useRef(0)
+      // The run being looked at right now, readable from an async continuation
+      // that started before the user switched runs.
+      const selectedRef = useRef(selected)
+      selectedRef.current = selected
 
       const loadSessionPolicy = useCallback(async () => {
         if (scope !== 'session' || sessionId === undefined) {
@@ -2056,6 +2198,8 @@ window.__ModuleLoader__.load({
 
       const loadTrace = useCallback(async (runId, silent = false) => {
         if (runId === undefined) return
+        const request = traceRequestRef.current + 1
+        traceRequestRef.current = request
         try {
           const value = await callRoute('run', {
             runId,
@@ -2063,9 +2207,24 @@ window.__ModuleLoader__.load({
             // the whole journal intentionally reads other sessions' runs.
             ...(scope === 'session' && sessionId !== undefined ? { sessionId } : {}),
           })
+          // A slower read for the run that was selected before must never
+          // replace the trace the user is looking at now.
+          if (request !== traceRequestRef.current) return
+          if (selectedRef.current !== runId) return
           setTrace(value)
+          // The server's own projection wins once it reports the answer.
+          for (const entry of questionsOf(value)) {
+            if (entry.status !== 'answered') continue
+            const id = entry.requestId
+            if (typeof id !== 'string' || id === '') continue
+            if (repliesRef.current[id] === undefined) {
+              repliesRef.current[id] = { answer: entry.answer ?? '' }
+              setReply((current) => ({ ...current, [id]: { answer: entry.answer ?? '' } }))
+            }
+          }
           if (silent !== true) setError(undefined)
         } catch (failure) {
+          if (request !== traceRequestRef.current) return
           setError(failure instanceof Error ? failure.message : String(failure))
         }
       }, [scope, sessionId])
@@ -2079,6 +2238,9 @@ window.__ModuleLoader__.load({
         // belong to whatever the panel shows next.
         setConfigOpen(false)
         setConfigError(undefined)
+        // An answered question belongs to the run that was just replaced.
+        repliesRef.current = {}
+        setReply({})
       }, [sessionId, scope])
 
       useEffect(() => {
@@ -2094,15 +2256,19 @@ window.__ModuleLoader__.load({
         return undefined
       }, [selected, loadTrace])
 
-      // Live polling: while anything is running, refresh quietly every 1.2s.
-      // It stops by itself when every run has settled.
+      // Live polling: while anything is running — or a subagent is waiting on an
+      // answer — refresh quietly every 1.2s. It stops when everything settled,
+      // so a panel left open on a finished run is not a permanent poller.
       const live = (trace !== undefined && (trace.status === 'running' || trace.status === 'pending'))
         || runs.some((run) => run.status === 'running' || run.status === 'pending')
+        || pendingQuestionCount(trace, reply) > 0
       useEffect(() => {
         if (live !== true) return undefined
         const timer = setInterval(() => {
           loadRuns(true)
-          if (selected !== undefined) loadTrace(selected, true)
+          // A reply in flight owns the next trace read: a poll that started
+          // before it would install the projection it is about to replace.
+          if (selected !== undefined && pendingRepliesRef.current === 0) loadTrace(selected, true)
         }, 1200)
         return () => clearInterval(timer)
       }, [live, selected, loadRuns, loadTrace])
@@ -2111,6 +2277,33 @@ window.__ModuleLoader__.load({
         loadRuns(true)
         if (selected !== undefined) loadTrace(selected, true)
       }, [loadRuns, loadTrace, selected])
+
+      /**
+       * Answer one question and make the answer stick.
+       *
+       * The HTTP call is the source of truth for acceptance; the local
+       * promotion keeps the card answered even if the next projection read is
+       * still the pending one. A rejection is rethrown so the card can show it.
+       */
+      const sendReply = useCallback(async ({ runId, requestId, sessionId: ownerSessionId, answer }) => {
+        const text = typeof answer === 'string' ? answer : ''
+        if (typeof runId !== 'string' || runId === '' || typeof requestId !== 'string' || requestId === '' || text.trim() === '') {
+          throw new Error(zh['question.missingIdentity'])
+        }
+        const target = typeof ownerSessionId === 'string' && ownerSessionId !== '' ? ownerSessionId : undefined
+        pendingRepliesRef.current += 1
+        try {
+          await callRoute('reply', {
+            runId, requestId, answer: text,
+            ...(target === undefined ? {} : { sessionId: target }),
+          })
+        } finally {
+          pendingRepliesRef.current -= 1
+        }
+        repliesRef.current = { ...repliesRef.current, [requestId]: { answer: text } }
+        setReply((current) => ({ ...current, [requestId]: { answer: text } }))
+        if (selected !== undefined) await loadTrace(selected, true)
+      }, [selected, loadTrace])
 
       const stop = useCallback(async () => {
         if (selected === undefined) return
@@ -2265,6 +2458,7 @@ window.__ModuleLoader__.load({
               key: `detail-inner:${trace.runId}`,
               trace, ctx, sessionId: dialogSessionId,
               onCancel: stop, onResume: resume, busy,
+              onReply: sendReply,
               onConfigure: () => {
                 setConfigError(undefined)
                 setConfigOpen(true)
@@ -2356,6 +2550,7 @@ window.__ModuleLoader__.load({
         ScopeChips, SubAgentRoster, ConfigDialog, ConcurrencyPill, WorkflowPage, WorkflowRightTab,
         openSubagentSession, resolveSessionCwd, readModelOptions, actorStatesOf, defaultScopeFor, currentSessionIdFrom, runsQueryFor,
         openSubagentFromRoster, effectiveSessionId, resolveModelDirectory, modelCatalogOf, resolveDialogModel, configOutcome,
+        QuestionCard, QuestionSection, questionsOf, pendingQuestionCount,
       },
 
       inject: ['slots'],

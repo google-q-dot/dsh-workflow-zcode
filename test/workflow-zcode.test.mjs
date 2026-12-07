@@ -178,7 +178,9 @@ test('tool schemas are object-rooted with declared properties', async () => {
   const ctx = stubContext()
   // The journal is in-memory here: apply must not touch the user's real database.
   apply(ctx, { journalFile: ':memory:' })
-  assert.equal(ctx.registered.length, 3)
+  // run, resume, list, reply, cancel: the 0.3 background model needs the two
+  // control tools so a parent can answer a question and stop a run.
+  assert.equal(ctx.registered.length, 5)
 
   for (const definition of ctx.registered) {
     // `ctx.tools.register()` stores `parameters` verbatim. Unlike `defineTool()`
@@ -201,17 +203,27 @@ test('tool schemas are object-rooted with declared properties', async () => {
   const resume = ctx.registered.find((definition) => definition.name === 'resume_zcode_workflow')
   assert.deepEqual(
     Object.keys(resume.parameters.properties).sort(),
-    ['allow_rehydrate', 'max_concurrency', 'run_id', 'subagent_model'],
+    ['allow_rehydrate', 'max_concurrency', 'run_id', 'subagent_model', 'wait'],
   )
   assert.deepEqual(resume.parameters.required, ['run_id'])
+  assert.equal(resume.parameters.properties.wait.type, 'boolean')
 
   const run = ctx.registered.find((definition) => definition.name === 'run_zcode_workflow')
   assert.deepEqual(
     Object.keys(run.parameters.properties).sort(),
-    ['args', 'dry_run', 'max_concurrency', 'max_total_agents', 'name', 'path', 'reuse_subagents', 'script', 'subagent_model'],
+    ['args', 'dry_run', 'max_concurrency', 'max_total_agents', 'name', 'path', 'reuse_subagents', 'script', 'subagent_model', 'wait'],
   )
+  assert.equal(run.parameters.properties.wait.type, 'boolean')
   // script/path are an either-or pair enforced by execute(), not JSON Schema.
   assert.equal(run.parameters.required, undefined)
+
+  const reply = ctx.registered.find((definition) => definition.name === 'reply_zcode_workflow')
+  assert.deepEqual(Object.keys(reply.parameters.properties).sort(), ['answer', 'request_id', 'run_id'])
+  assert.deepEqual(reply.parameters.required, ['run_id', 'request_id', 'answer'])
+
+  const cancel = ctx.registered.find((definition) => definition.name === 'cancel_zcode_workflow')
+  assert.deepEqual(Object.keys(cancel.parameters.properties).sort(), ['run_id'])
+  assert.deepEqual(cancel.parameters.required, ['run_id'])
 })
 
 test('tool schemas equal what the DSH implicit property-map compiler produces', async () => {
@@ -272,6 +284,71 @@ test('the tool schema keywords stay inside the supported subset', async () => {
     walk(definition.parameters, `${definition.name}.parameters`)
     walk(definition.output.schema, `${definition.name}.output`)
   }
+})
+
+test('reply/cancel schemas pass a Moonshot-style strict tool validator', async () => {
+  const { apply } = await import('../index.mjs')
+  const ctx = stubContext()
+  apply(ctx, { journalFile: ':memory:' })
+
+  // Moonshot (Kimi) publishes tools with a strict JSON Schema check: an object
+  // root carrying `properties`, `required` as a declared string array, and no
+  // top-level combinator or root `additionalProperties` that would conflict
+  // with the property map. Walk every shipped tool so a future field cannot
+  // silently reintroduce one of those shapes.
+  const assertStrictSchema = (node, path) => {
+    if (node === null || typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      node.forEach((entry, index) => assertStrictSchema(entry, `${path}[${index}]`))
+      return
+    }
+    assert.equal(Object.hasOwn(node, 'anyOf'), false, `Moonshot strict rejects anyOf at ${path}`)
+    assert.equal(Object.hasOwn(node, 'allOf'), false, `Moonshot strict rejects allOf at ${path}`)
+    if (node.type !== undefined) assert.equal(typeof node.type, 'string', `type must be a string at ${path}`)
+    if (node.required !== undefined) {
+      assert.equal(Array.isArray(node.required), true, `required must be an array at ${path}`)
+      assert.ok(node.required.length > 0, `required must not be empty at ${path}`)
+      assert.equal(new Set(node.required).size, node.required.length, `required must be unique at ${path}`)
+      for (const key of node.required) {
+        assert.equal(typeof key, 'string', `required entries must be strings at ${path}`)
+        assert.equal(node.properties !== undefined && Object.hasOwn(node.properties, key), true,
+          `${path} requires undeclared property ${key}`)
+      }
+    }
+    if (node.properties !== undefined) {
+      assert.equal(typeof node.properties, 'object', `properties must be a map at ${path}`)
+      for (const [name, schema] of Object.entries(node.properties)) {
+        assertStrictSchema(schema, `${path}.properties.${name}`)
+      }
+    }
+    if (node.items !== undefined) assertStrictSchema(node.items, `${path}.items`)
+  }
+
+  for (const definition of ctx.registered) {
+    const parameters = definition.parameters
+    assert.equal(parameters.type, 'object', `${definition.name} must have an object root`)
+    assert.equal(Object.hasOwn(parameters, 'anyOf'), false, `${definition.name} must not use a root anyOf`)
+    assert.equal(Object.hasOwn(parameters, 'oneOf'), false, `${definition.name} must not use a root oneOf`)
+    assert.equal(Object.hasOwn(parameters, 'allOf'), false, `${definition.name} must not use a root allOf`)
+    // The property map is the contract; a root `additionalProperties` schema
+    // would contradict it, so strict gateways reject the pair.
+    assert.equal(Object.hasOwn(parameters, 'additionalProperties'), false,
+      `${definition.name} must not declare a root additionalProperties`)
+    assertStrictSchema(parameters, `${definition.name}.parameters`)
+  }
+
+  const reply = ctx.registered.find((definition) => definition.name === 'reply_zcode_workflow')
+  assert.ok(reply !== undefined, 'reply_zcode_workflow must be registered')
+  assert.deepEqual(reply.parameters.required, ['run_id', 'request_id', 'answer'])
+  for (const key of ['run_id', 'request_id', 'answer']) {
+    assert.equal(reply.parameters.properties[key].type, 'string', `reply ${key} is a string`)
+  }
+  assert.equal(reply.parameters.properties.answer.description.includes('Must not be empty'), true)
+
+  const cancel = ctx.registered.find((definition) => definition.name === 'cancel_zcode_workflow')
+  assert.ok(cancel !== undefined, 'cancel_zcode_workflow must be registered')
+  assert.deepEqual(cancel.parameters.required, ['run_id'])
+  assert.equal(cancel.parameters.properties.run_id.type, 'string')
 })
 
 test('client half: adds one foot-of-sidebar action and one main panel', async () => {
@@ -784,7 +861,7 @@ test('the run tool reaches the sandbox seam instead of throwing a ReferenceError
   // A missing spawn is a structured failure. An undeclared identifier anywhere
   // on this path (the `maxTotalAgents` regression) would surface as a thrown
   // ReferenceError instead, which is what this asserts cannot happen.
-  const result = await run.execute({ script: 'return 1' }, { agent: { id: 'sess-parent' } })
+  const result = await run.execute({ script: 'return 1', wait: true }, { agent: { id: 'sess-parent' } })
   assert.equal(typeof result, 'object')
   assert.match(result.error.message, /sandbox could not start/)
   assert.match(result.error.message, /no subprocess in this test/)

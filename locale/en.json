@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "ZCode Workflows",
-    "description": "Compile and run ZCode dynamic workflows (.dwf.ts) on the DSH workflow engine, with typed subagent results, phases, reports and markdown deliverables."
+    "description": "Compile and run ZCode dynamic workflows (.dwf.ts) on the DSH workflow engine: background-first runs with settlement wakeups, typed subagent results, phases, reports, parent questions and markdown deliverables."
   }
 }

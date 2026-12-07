@@ -17,7 +17,6 @@ const clientSource = await readFile(new URL('../client.js', import.meta.url), 'u
 
 /** Load client.js with a minimal React stub, returning its exports. */
 function loadClient({ openInitial = false } = {}) {
-  let loaded
   const react = {
     createElement(type, props, ...children) {
       return { type, props: props ?? {}, children: children.flat() }
@@ -25,7 +24,14 @@ function loadClient({ openInitial = false } = {}) {
     useState: (initial) => [initial === false ? openInitial : initial, () => {}],
     useEffect: () => {},
     useCallback: (fn) => fn,
+    useRef: (initial) => ({ current: initial }),
   }
+  return loadWithReact(react)
+}
+
+/** Load client.js against an arbitrary React stub (used by the hook renderer). */
+function loadWithReact(react) {
+  let loaded
   const window = { __ModuleLoader__: { load({ factory }) { loaded = factory(() => react) } } }
   const previous = globalThis.window
   globalThis.window = window
@@ -35,6 +41,86 @@ function loadClient({ openInitial = false } = {}) {
     globalThis.window = previous
   }
   return loaded
+}
+
+/**
+ * A tiny stateful renderer: enough of React to click an option, submit a form
+ * and observe the re-rendered tree. Hooks are positional, exactly like the real
+ * thing, so a component that adds a state hook mid-tree is still safe here.
+ */
+function interactiveRenderer() {
+  const hooks = []
+  let cursor = 0
+  let root
+  let current
+
+  const evaluate = (node) => {
+    if (node === null || node === undefined || node === false) return node
+    if (Array.isArray(node)) return node.map(evaluate)
+    if (typeof node === 'object' && typeof node.type === 'function') {
+      return evaluate(node.type(node.props ?? {}))
+    }
+    if (typeof node === 'object') {
+      const children = node.children ?? node.props?.children
+      if (children === undefined) return node
+      return { ...node, children: evaluate(children) }
+    }
+    return node
+  }
+
+  const render = () => {
+    cursor = 0
+    current = evaluate(root)
+    return current
+  }
+
+  const react = {
+    createElement(type, props, ...children) {
+      return { type, props: props ?? {}, children: children.flat() }
+    },
+    useState(initial) {
+      const index = cursor
+      cursor += 1
+      if (!(index in hooks)) hooks[index] = typeof initial === 'function' ? initial() : initial
+      const set = (next) => {
+        const value = typeof next === 'function' ? next(hooks[index]) : next
+        if (Object.is(value, hooks[index])) return
+        hooks[index] = value
+        render()
+      }
+      return [hooks[index], set]
+    },
+    useRef(initial) {
+      const index = cursor
+      cursor += 1
+      if (!(index in hooks)) hooks[index] = { current: initial }
+      return hooks[index]
+    },
+    useEffect() {},
+    useCallback: (fn) => fn,
+  }
+
+  return {
+    react,
+    mount(element) {
+      root = element
+      return render()
+    },
+    tree: () => current,
+  }
+}
+
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+function byType(node, type) {
+  const found = []
+  walk(node, (element) => { if (element.type === type) found.push(element) })
+  return found
 }
 
 /** Walk an element tree, invoking function components. */
@@ -667,4 +753,149 @@ test('run card exposes delete action only for settled runs and forwards the runI
     if (node?.props?.['data-run-delete'] !== undefined) liveDeleteButton = node
   })
   assert.equal(liveDeleteButton, undefined)
+})
+
+/* ------------------------------------------------------- user questions */
+
+const QUESTION = {
+  requestId: 'q-1', runId: 'r1', actorName: '调研员',
+  question: '需要多少内存？', context: '部署目标是一台 8 GB 的机器',
+  options: ['4 GB', '8 GB'], status: 'pending', answer: null,
+}
+
+test('questions: a pending question shows its actor, text, context, options and a form', () => {
+  const client = loadClient()
+  const tree = client.__internals.QuestionSection({
+    trace: { runId: 'r1', questions: [QUESTION], pendingQuestions: [QUESTION] },
+    sessionId: 's1', onReply: async () => {},
+  })
+  const text = textOf(tree)
+  assert.match(text, /子代理提问 1/)
+  assert.match(text, /调研员/)
+  assert.match(text, /需要多少内存？/)
+  assert.match(text, /部署目标是一台 8 GB 的机器/)
+  assert.match(text, /4 GB/)
+  assert.match(text, /8 GB/)
+  assert.match(text, /提交回复/)
+  assert.equal(byTestId(tree, 'question-card').length, 1)
+  assert.equal(byTestId(tree, 'question-option').length, 2)
+  assert.equal(byTestId(tree, 'question-input').length, 1)
+  assert.equal(byTestId(tree, 'question-submit').length, 1)
+  assert.equal(byTestId(tree, 'question-card')[0].props['data-question-status'], 'pending')
+})
+
+test('questions: choosing an option fills the input; submitting sends exactly the reply payload', async () => {
+  const renderer = interactiveRenderer()
+  const client = loadWithReact(renderer.react)
+  const sent = []
+  renderer.mount(client.__internals.QuestionSection({
+    trace: { runId: 'r1', questions: [QUESTION] },
+    sessionId: 'owner-sess',
+    onReply: async (payload) => { sent.push(payload) },
+  }))
+
+  byTestId(renderer.tree(), 'question-option')[1].props.onClick()
+  assert.equal(byTestId(renderer.tree(), 'question-input')[0].props.value, '8 GB')
+
+  const form = byType(renderer.tree(), 'form')[0]
+  await form.props.onSubmit({ preventDefault() {} })
+
+  assert.deepEqual(sent, [{ runId: 'r1', requestId: 'q-1', sessionId: 'owner-sess', answer: '8 GB' }])
+  // The card flips to answered, so a second click has nothing left to submit.
+  const text = textOf(renderer.tree())
+  assert.match(text, /已回复/)
+  assert.match(text, /8 GB/)
+  assert.equal(byTestId(renderer.tree(), 'question-submit').length, 0)
+  assert.equal(byType(renderer.tree(), 'form').length, 0)
+})
+
+test('questions: a slow reply disables resubmission, so one click sends one answer', async () => {
+  const renderer = interactiveRenderer()
+  const client = loadWithReact(renderer.react)
+  const gate = deferred()
+  const sent = []
+  renderer.mount(client.__internals.QuestionSection({
+    trace: { runId: 'r1', questions: [QUESTION] },
+    sessionId: 's1',
+    onReply: (payload) => { sent.push(payload); return gate.promise },
+  }))
+
+  byTestId(renderer.tree(), 'question-option')[0].props.onClick()
+  const first = byType(renderer.tree(), 'form')[0].props.onSubmit({ preventDefault() {} })
+  // While the request is in flight the button says so and is disabled.
+  const busy = byTestId(renderer.tree(), 'question-submit')[0]
+  assert.equal(busy.props.disabled, true)
+  assert.match(textOf(renderer.tree()), /提交中/)
+  // A second submit (a double click) is refused locally, not sent twice.
+  await byType(renderer.tree(), 'form')[0].props.onSubmit({ preventDefault() {} })
+  assert.equal(sent.length, 1)
+
+  gate.resolve()
+  await first
+  assert.equal(sent.length, 1)
+  assert.match(textOf(renderer.tree()), /已回复/)
+})
+
+test('questions: a rejected reply keeps the form and shows the failure', async () => {
+  const renderer = interactiveRenderer()
+  const client = loadWithReact(renderer.react)
+  renderer.mount(client.__internals.QuestionSection({
+    trace: { runId: 'r1', questions: [QUESTION] },
+    sessionId: 's1',
+    onReply: async () => { throw new Error('409 conflict') },
+  }))
+  byTestId(renderer.tree(), 'question-option')[0].props.onClick()
+  await byType(renderer.tree(), 'form')[0].props.onSubmit({ preventDefault() {} })
+
+  const text = textOf(renderer.tree())
+  assert.match(text, /提交失败/)
+  assert.match(text, /409 conflict/)
+  assert.match(text, /待回答/)
+  // The failed answer is not lost and can be retried.
+  assert.equal(byTestId(renderer.tree(), 'question-input')[0].props.value, '4 GB')
+  assert.equal(byTestId(renderer.tree(), 'question-submit')[0].props.disabled, false)
+})
+
+test('questions: an answered projection renders the answer and no form', () => {
+  const client = loadClient()
+  const answered = { ...QUESTION, status: 'answered', answer: '8 GB' }
+  const tree = client.__internals.QuestionSection({
+    trace: { runId: 'r1', questions: [answered] }, sessionId: 's1', onReply: async () => {},
+  })
+  const text = textOf(tree)
+  assert.match(text, /已回复/)
+  assert.match(text, /8 GB/)
+  assert.equal(byTestId(tree, 'question-submit').length, 0)
+  assert.equal(byTestId(tree, 'question-card')[0].props['data-question-status'], 'answered')
+})
+
+test('questions: the projection dedupes pendingQuestions and drops another run', () => {
+  const client = loadClient()
+  const { questionsOf, pendingQuestionCount } = client.__internals
+  const trace = {
+    runId: 'r1',
+    questions: [{ requestId: 'q1', status: 'answered', answer: 'A' }],
+    pendingQuestions: [
+      { requestId: 'q1', status: 'pending' },
+      { requestId: 'q2', status: 'pending' },
+      { requestId: 'q3', runId: 'other-run', status: 'pending' },
+    ],
+  }
+  const list = questionsOf(trace)
+  assert.deepEqual(list.map((question) => question.requestId), ['q1', 'q2'])
+  assert.equal(list[0].status, 'answered')
+  // A parked subagent keeps the panel polling until it is answered.
+  assert.equal(pendingQuestionCount(trace, {}), 1)
+  assert.equal(pendingQuestionCount(trace, { q2: { answer: 'B' } }), 0)
+  assert.equal(pendingQuestionCount(undefined, undefined), 0)
+})
+
+test('questions: without an owning session the form refuses to submit', () => {
+  const client = loadClient()
+  const tree = client.__internals.QuestionSection({
+    trace: { runId: 'r1', questions: [QUESTION] }, sessionId: undefined, onReply: async () => {},
+  })
+  assert.match(textOf(tree), /缺少运行、问题或所属会话标识/)
+  assert.equal(byTestId(tree, 'question-submit')[0].props.disabled, true)
+  assert.equal(byTestId(tree, 'question-input')[0].props.disabled, true)
 })

@@ -24,6 +24,10 @@
  * ⚠ 重建说明：注释按公布文本**压缩**，但每条 API 的语义、上限、失败形态都照原文；
  * 怀疑某句时以 `.recon` 里的偏移为准。snippet（EvalWorkflowSnippet）用的是子集 `voe`：
  * 只有 args / log / files / git / world —— **没有** agent / report / phase / artifact。
+ *
+ * 作用域：本文件只声明 **workflow 脚本作用域**里能直接引用的名字。子代理在自己回合里
+ * 使用的宿主工具（例如 ask_parent_session）、以及宿主工具参数（例如 wait）不在这里，
+ * 也不应被写成脚本可调用的全局函数。详见文末「非 facade 的运行时事实」。
  */
 
 /* ============================ agent（spa @7690724） ============================ */
@@ -382,4 +386,17 @@ declare const world: {
  *    并把 Math.random 覆盖成抛错。这是运行期护栏，不是编译期诊断（见 reference/compile-pipeline.md §8）。
  * 3) snippet（EvalWorkflowSnippet）用子集 facade `voe`：只有 args / log / files / git / world，
  *    并以只读方式跑（world.run 仍会问用户确认）。
+ *
+ * 4) 子代理的提问工具：每个 actor 在**自己的回合里**还拥有一个宿主工具 `ask_parent_session`
+ *    （参数 question / context? / options?；返回 { ok, requestId, answer, answeredBy } 或
+ *    { ok: false, error }）。它不属于脚本作用域，facade 也不声明它：`.dwf.ts` 正文无法直接调用，
+ *    脚本只能在 ask 的指令里让子代理自行决定是否提问。父会话通过 `reply_zcode_workflow` 工具或
+ *    工作流面板回答；问题默认在 30 分钟内无人回答会以 timed_out 取消（可通过 `questionTimeoutMs` 配置，设为 0 关闭超时）。
+ *
+ * 5) 后台与取消：`wait`（工具参数，默认 false）与 `cancel_zcode_workflow` 都是宿主工具层的能力，
+ *    不是脚本 API。脚本里没有 wait / cancel / ask_parent_session 这些全局；停下父会话当前回合不会
+ *    取消后台运行，只有显式取消、停止/归档所属会话或宿主卸载才会。
+ *
+ * 6) 结算唤醒：后台尝试到达终态时由宿主唤醒父会话（每次尝试一次）。这同样不是脚本能力；
+ *    脚本只能通过 report()/artifact.* 留下人可读的内容，不能自己发通知，也不能让 run 续命。
  */

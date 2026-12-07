@@ -41,6 +41,7 @@ import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 
 import { validate } from './actor-pool.mjs'
+import { jsonSafe } from './json.mjs'
 import { createDecoder, encode } from './protocol.mjs'
 
 /** Absolute path of the sandbox entry, resolved from this module. */
@@ -415,6 +416,9 @@ function parametersSchema(properties, required = []) {
  * @param {object} input.parentAgent the agent that called the tool
  * @param {string} input.cwd
  * @param {object} [input.agentOptions] provider/model pins for children
+ * @param {object} [input.questionCoordinator] per-host parent-question coordinator
+ * @param {string} [input.runId] run which owns these actors
+ * @param {string} [input.parentSessionId] parent session, defaults to parentAgent.id
  * @param {string | object} [input.modelPolicy] initial runtime policy: `"session"`,
  *   `"provider/model"`, or `{ mode: 'session' | 'fixed', ... }`
  * @returns {{ createActor: Function, resumeActor: Function, sendTurn: Function, readReply: Function,
@@ -430,6 +434,9 @@ export function createAgentRuntime({
   agentOptions,
   signal,
   usageSink,
+  questionCoordinator,
+  runId,
+  parentSessionId = parentAgent?.id,
   autoArchiveSubagents = true,
   /** Optional cross-process ownership claim / release for actor sessions. */
   acquireSession,
@@ -443,6 +450,14 @@ export function createAgentRuntime({
   const sessions = new Map()
   /** childSessionId → live actor record: its Agent, current route, and turn state. */
   const actors = new Map()
+  /**
+   * childSessionId → identity the pool declared for that actor.
+   *
+   * It survives `dispose()` on purpose: teardown still has to cancel that
+   * child's pending parent questions, and the coordinator is keyed by the
+   * session id rather than by a live Agent.
+   */
+  const actorMeta = new Map()
   /** Sessions this runtime currently owns through the journal lease. */
   const held = new Set()
 
@@ -822,10 +837,84 @@ export function createAgentRuntime({
   })
 
   /**
+   * The `ask_parent_session` tool for one child.
+   *
+   * The executor closes over the actor identity the PARENT supplied at creation
+   * time (`siteId`/`ordinal`/`name`) and the child's own session id, so a child
+   * cannot impersonate another actor or another session: the tool arguments are
+   * only the question, its context, and optional candidate answers. The answer
+   * comes back as one JSON object, because the model reads a tool result as text
+   * and a thrown error would lose the reason the question failed.
+   */
+  const askParentSessionTool = (sessionId, actor) => ({
+    name: 'ask_parent_session',
+    description:
+      'Ask the parent session a question and wait for its answer. '
+      + 'Use this when the work depends on a decision, a choice, or information only the parent can provide. '
+      + 'The call blocks until the parent answers, the question is cancelled, or the run ends, '
+      + 'and returns { ok: true, requestId, answer, answeredBy } or { ok: false, error: { code, message } }.',
+    parameters: parametersSchema({
+      question: {
+        type: 'string',
+        description: 'The question itself. Must not be empty.',
+      },
+      context: {
+        type: 'string',
+        description: 'Optional background the parent needs to answer well (what was tried, why it matters).',
+      },
+      options: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Optional candidate answers. The parent may answer freely instead of picking one.',
+      },
+    }, ['question']),
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_args, value) {
+        if (value?.ok === true) {
+          return [{ type: 'text', text: `the parent answered: ${String(value.answer)}` }]
+        }
+        const reason = value?.error?.message ?? value?.error?.code ?? 'the parent did not answer'
+        return [{ type: 'text', text: `ask_parent_session did not get an answer: ${String(reason)}` }]
+      },
+    },
+    async execute(args, exec) {
+      const prompt = typeof args?.question === 'string' ? args.question.trim() : ''
+      if (prompt === '') {
+        return { ok: false, error: { code: 'invalid_question', message: 'question must be a non-empty string' } }
+      }
+      let choices
+      if (args?.options !== undefined && args?.options !== null) {
+        if (!Array.isArray(args.options) || args.options.some((entry) => typeof entry !== 'string' || entry.trim() === '')) {
+          return { ok: false, error: { code: 'invalid_question', message: 'options must be an array of non-empty strings' } }
+        }
+        choices = args.options
+      }
+      const context = typeof args?.context === 'string' ? args.context.trim() : ''
+      const outcome = await questionCoordinator.ask({
+        runId,
+        parentSessionId: actor.parentSessionId ?? parentSessionId ?? parentAgent?.id,
+        actorSiteId: actor.siteId,
+        actorOrdinal: actor.ordinal,
+        actorName: actor.name ?? undefined,
+        childSessionId: sessionId,
+        question: prompt,
+        ...(context === '' ? {} : { context }),
+        ...(choices === undefined ? {} : { options: choices }),
+        ...(exec?.signal === undefined ? {} : { signal: exec.signal }),
+        ...(signal === undefined ? {} : { runSignal: signal }),
+      })
+      // The Host validates a tool value as lossless JSON; `jsonSafe` removes the
+      // `undefined` keys a plain object would leak.
+      return jsonSafe(outcome)
+    },
+  })
+
+  /**
    * Everything a child session needs, registered in ONE place so `createActor`
    * and `resumeActor` can never drift apart.
    */
-  const registerChildTools = (agentCtx, child, sessionId) => {
+  const registerChildTools = (agentCtx, child, sessionId, actor) => {
     // `structured_output` is this plugin's name; `submit_result` is ZCode's.
     // Both write the same capture slot, so either satisfies the current ask.
     for (const toolName of ['structured_output', 'submit_result']) {
@@ -842,6 +931,16 @@ export function createAgentRuntime({
       existing = undefined
     }
     if (existing === undefined) agentCtx.tools.register(localToolSearchTool(agentCtx, child))
+    // Parent questions need a coordinator AND the run identity the pool handed
+    // over. A composition that wires neither simply offers no such tool, which
+    // is better than a tool that can never succeed.
+    if (questionCoordinator !== undefined
+      && typeof questionCoordinator.ask === 'function'
+      && typeof runId === 'string' && runId !== ''
+      && typeof actor?.siteId === 'string' && actor.siteId !== ''
+      && Number.isSafeInteger(actor.ordinal) && actor.ordinal >= 0) {
+      agentCtx.tools.register(askParentSessionTool(sessionId, actor))
+    }
   }
 
   // One subscription for the whole run: assistant messages are the transcript,
@@ -882,9 +981,13 @@ export function createAgentRuntime({
   })
 
   return {
-    async createActor({ sessionId, name, persona }) {
+    async createActor({ sessionId, name, persona, siteId, ordinal }) {
       const entry = entryFor(sessionId)
       entry.persona = persona ?? null
+      // The pool owns the declaration; capture it here so the child's tool
+      // executor can attribute its questions without trusting tool arguments.
+      const actor = { siteId, ordinal, name, parentSessionId }
+      actorMeta.set(sessionId, actor)
       const personaText = typeof persona === 'string'
         ? persona
         : (persona !== null && typeof persona === 'object' && typeof persona.system === 'string' ? persona.system : '')
@@ -939,16 +1042,20 @@ export function createAgentRuntime({
           // The capture tool is registered once; it validates against whatever
           // schema the CURRENT turn published, which is how a per-ask schema is
           // enforced without the unverified `when` option.
-          registerChildTools(agentCtx, child, sessionId)
+          registerChildTools(agentCtx, child, sessionId, actor)
         },
       })
       } catch (error) {
+        actorMeta.delete(sessionId)
         await release(sessionId)
         throw error
       }
       // The record's route is the source of truth for `resolved_model`: it is
       // updated by every runtime switch, so the journal never keeps a stale pin.
       const record = registerActor({ sessionId, name, handle, options })
+      // The tool closure above reads this object, so a child that renamed itself
+      // is attributed under the name the runtime actually reports.
+      actor.name = handle?.name ?? name
       return {
         ...handle,
         sessionId,
@@ -982,9 +1089,13 @@ export function createAgentRuntime({
      * A fresh session would silently lose the actor's earlier turns, which is
      * worse than failing: the replay would then disagree with the recorded run.
      */
-    async resumeActor({ sessionId, cwd, name, persona }) {
+    async resumeActor({ sessionId, cwd, name, persona, siteId, ordinal }) {
       const entry = entryFor(sessionId)
       entry.persona = persona ?? null
+      // A resumed actor keeps its declaration: cancelling its questions still
+      // has to work after the Agent object is gone.
+      const actor = { siteId, ordinal, name, parentSessionId }
+      actorMeta.set(sessionId, actor)
       const personaText = typeof persona === 'string'
         ? persona
         : (persona !== null && typeof persona === 'object' && typeof persona.system === 'string' ? persona.system : '')
@@ -1028,10 +1139,11 @@ export function createAgentRuntime({
             } catch {
               // keep the inherited directory
             }
-            registerChildTools(agentCtx, child, sessionId)
+            registerChildTools(agentCtx, child, sessionId, actor)
           },
         })
         const record = registerActor({ sessionId, name, handle, options })
+        actor.name = handle?.name ?? name
         return {
           ...handle,
           sessionId,
@@ -1052,6 +1164,7 @@ export function createAgentRuntime({
           : 'actor_resume_failed'
         // A session that cannot be resumed is not held by this run; releasing
         // lets a retry claim it once the real cause is fixed.
+        actorMeta.delete(sessionId)
         await release(sessionId)
         throw failure
       }
@@ -1199,8 +1312,20 @@ export function createAgentRuntime({
     },
 
     async dispose(handle) {
+      // Cancel BEFORE disposing: a question the child is waiting on must settle
+      // while its Agent still exists, otherwise the tool never returns and the
+      // subagent stays parked on a promise nobody owns.
+      if (questionCoordinator !== undefined && typeof questionCoordinator.cancelChild === 'function'
+        && typeof runId === 'string' && runId !== '') {
+        try {
+          await questionCoordinator.cancelChild(runId, handle.sessionId, 'child_closed')
+        } catch {
+          // A cancel failure must not block releasing the child session.
+        }
+      }
       sessions.delete(handle.sessionId)
       actors.delete(handle.sessionId)
+      actorMeta.delete(handle.sessionId)
       try {
         await handle.dispose()
       } catch {
@@ -1217,13 +1342,30 @@ export function createAgentRuntime({
       await release(handle.sessionId)
     },
 
-    /** Release the session subscription and any still-held claims. */
+    /**
+     * Release every child waiter, the session subscription, and all claims.
+     *
+     * Questions are settled here as well as in `dispose`, because a runtime can
+     * be closed while a child turn (and therefore a live `ask_parent_session`
+     * call) is still in flight.
+     */
     async close() {
       try {
         off()
       } catch {
         // teardown is not an error
       }
+      if (questionCoordinator !== undefined && typeof questionCoordinator.cancelChild === 'function'
+        && typeof runId === 'string' && runId !== '') {
+        for (const sessionId of [...actorMeta.keys()]) {
+          try {
+            await questionCoordinator.cancelChild(runId, sessionId, 'run_ended')
+          } catch {
+            // one stubborn waiter must not strand the rest
+          }
+        }
+      }
+      actorMeta.clear()
       for (const sessionId of [...held]) await release(sessionId)
     },
   }
@@ -1238,9 +1380,11 @@ export function createAgentRuntime({
  * @param {object} input.subprocess `ctx.subprocess`
  * @param {object} [input.session] the calling Session, for its policy
  * @param {string} input.cwd
+ * @param {AbortSignal} [input.signal] the workflow run's signal; aborting it
+ *   terminates the world child exactly like the timeout does
  * @returns {(argv: readonly string[], options: { timeoutMs?: number }) => Promise<{ exitCode: number|null, stdout: string, stderr: string, timedOut?: boolean }>}
  */
-export function createHostExec({ sandbox, sandboxPolicy, subprocess, session, cwd }) {
+export function createHostExec({ sandbox, sandboxPolicy, subprocess, session, cwd, signal }) {
   return async function exec(argv, { timeoutMs = 300_000 } = {}) {
     const policy = sandboxPolicy.resolve(session === undefined ? {} : { session })
     let spawnArgv = [...argv]
@@ -1259,7 +1403,16 @@ export function createHostExec({ sandbox, sandboxPolicy, subprocess, session, cw
     }
 
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort('timeout'), Math.max(1, timeoutMs))
+    // One signal for both reasons, because the provider only takes one: a run
+    // abort must terminate the child just as a timeout does, while the reason
+    // stays distinguishable so `timedOut` never lies about a cancelled run.
+    const abortWith = (reason) => {
+      if (controller.signal.aborted !== true) controller.abort(reason)
+    }
+    const onRunAbort = () => abortWith('run_aborted')
+    if (signal?.aborted === true) abortWith('run_aborted')
+    else signal?.addEventListener?.('abort', onRunAbort, { once: true })
+    const timer = setTimeout(() => abortWith('timeout'), Math.max(1, timeoutMs))
     try {
       const handle = subprocess.spawn({
         argv: spawnArgv,
@@ -1284,7 +1437,9 @@ export function createHostExec({ sandbox, sandboxPolicy, subprocess, session, cw
       }
       const stdout = read('stdout')
       const stderr = read('stderr')
-      const timedOut = controller.signal.aborted === true
+      // Only the timeout reason is a timeout; a run abort also aborts the same
+      // controller and must not be reported as one.
+      const timedOut = controller.signal.aborted === true && controller.signal.reason === 'timeout'
       // A lossy read means bytes were dropped: report it instead of letting a
       // truncated string look like a complete output.
       const lossy = stdout.lossy === true || stderr.lossy === true
@@ -1298,6 +1453,11 @@ export function createHostExec({ sandbox, sandboxPolicy, subprocess, session, cw
       }
     } finally {
       clearTimeout(timer)
+      try {
+        signal?.removeEventListener?.('abort', onRunAbort)
+      } catch {
+        // a signal that refuses removal still fires at most once
+      }
     }
   }
 }

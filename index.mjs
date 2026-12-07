@@ -37,6 +37,8 @@ import { createTraceStore } from './src/engine/trace-projection.mjs'
 import { createWorkflowControlService, WorkflowServiceError, ZCODE_SERVICE_NAME } from './src/engine/control-service.mjs'
 import { readWorkflowSessionHistory } from './src/engine/session-history.mjs'
 import { inputHash } from './src/engine/input-hash.mjs'
+import { createParentWakeup } from './src/engine/parent-wakeup.mjs'
+import { createQuestionCoordinator } from './src/engine/question-coordinator.mjs'
 
 export const name = 'dsh-workflow-zcode'
 
@@ -59,6 +61,8 @@ export const inject = {
   // Archiving a finished subagent session; absent on a Host without the
   // registry, where auto-archival becomes a safe no-op.
   workspaceRegistry: { required: false },
+  // Resolves an ordinary cold parent Session without creating a new identity.
+  sessionController: { required: false },
   // Read-only transcript of an archived actor session.
   sessionQuery: { required: false },
   // Used only to offer the Host's real model catalog on the confirmation card;
@@ -70,6 +74,8 @@ const DEFAULTS = {
   runToolName: 'run_zcode_workflow',
   listToolName: 'list_zcode_workflows',
   resumeToolName: 'resume_zcode_workflow',
+  replyToolName: 'reply_zcode_workflow',
+  cancelToolName: 'cancel_zcode_workflow',
   typeCheck: true,
   confirmExecution: 'ask',
   maxTotalAgents: 200,
@@ -81,6 +87,8 @@ const DEFAULTS = {
   autoArchiveSubagents: true,
   // Cross-run reuse stays opt-in: a fresh run normally starts clean contexts.
   reuseSubagents: false,
+  questionDelivery: 'followup',
+  questionTimeoutMs: 30 * 60_000,
   globalWorkflowDir: '',
   projectWorkflowDir: '.zcode/workflows',
   journalFile: '',
@@ -109,7 +117,12 @@ ZCode authoring surface:
 - \`world.run(command, args, { timeoutMs })\`, \`files.read/glob/grep\`, \`git.changedFiles/diff/status/log\` read the workspace read-only, without a shell.
 - \`args\` holds the validated workflow arguments.
 
-Submit either \`script\` (the body) or \`path\` (a saved \`.dwf.ts\` whose front matter declares the arguments).`
+Submit either \`script\` (the body) or \`path\` (a saved \`.dwf.ts\` whose front matter declares the arguments).
+
+Runs start in the BACKGROUND by default (\`wait: false\`): the tool returns a run id immediately, and this session is woken with the outcome when the run settles or a subagent needs your decision. Do not poll a background run.
+- A subagent that needs the parent session calls \`ask_parent_session\`; answer it with \`reply_zcode_workflow({ run_id, request_id, answer })\`, or the user answers in the workflow panel.
+- Stop a background run with \`cancel_zcode_workflow({ run_id })\` when the user asks you to.
+- Pass \`wait: true\` only when this same turn genuinely needs the result; that mode blocks and honours the caller's cancellation.`
 
 /**
  * Open the journal once per plugin instance. It is the run's source of truth:
@@ -147,6 +160,8 @@ export function apply(ctx, config = {}) {
     runToolName: String(merged.runToolName),
     listToolName: String(merged.listToolName),
     resumeToolName: String(merged.resumeToolName),
+    replyToolName: String(merged.replyToolName),
+    cancelToolName: String(merged.cancelToolName),
     typeCheck: merged.typeCheck !== false,
     confirmExecution: resolveConfirmExecution(merged.confirmExecution),
     maxTotalAgents: Number(merged.maxTotalAgents ?? 200),
@@ -154,6 +169,12 @@ export function apply(ctx, config = {}) {
     subagentModel: typeof merged.subagentModel === 'string' ? merged.subagentModel : '',
     autoArchiveSubagents: merged.autoArchiveSubagents !== false,
     reuseSubagents: merged.reuseSubagents === true,
+    questionDelivery: merged.questionDelivery === 'steer' ? 'steer' : 'followup',
+    questionTimeoutMs: merged.questionTimeoutMs === 0
+      ? 0
+      : (Number.isFinite(Number(merged.questionTimeoutMs)) && Number(merged.questionTimeoutMs) > 0
+        ? Math.floor(Number(merged.questionTimeoutMs))
+        : 30 * 60_000),
     globalWorkflowDir: merged.globalWorkflowDir || join(homedir(), '.zcode', 'workflows'),
     projectWorkflowDir: merged.projectWorkflowDir || '.zcode/workflows',
     journalFile: typeof merged.journalFile === 'string' ? merged.journalFile : '',
@@ -173,7 +194,18 @@ export function apply(ctx, config = {}) {
     // Abort first: a controller that is still driving a child would keep
     // writing into a journal we are about to close.
     for (const handle of activeRuns.values()) {
+      handle.stopReason = 'the host unloaded the workflow plugin'
       abortLiveRun(handle, 'the host unloaded the workflow plugin')
+    }
+    try {
+      wakeup.close?.()
+    } catch {
+      // stop attempts to deliver into a closing session
+    }
+    try {
+      questionCoordinator.close?.()
+    } catch {
+      // waiters are process-local and are being torn down anyway
     }
     try {
       journal.close()
@@ -186,8 +218,10 @@ export function apply(ctx, config = {}) {
    * hot-update methods (`setMaxConcurrency`, `setAgentOptions`). A bare
    * AbortController is accepted for older callers and tests. */
   const activeRuns = new Map()
-  /** parentSessionId → Set<runId>, for `workspace/session-stop`. */
+  /** parentSessionId → Set<runId>, for activity reporting and session-stop. */
   const runsBySession = new Map()
+  /** runId → background execution Promise; keeps failures observed and unload drainable. */
+  const inflightRuns = new Map()
 
   const controllerOf = (handle) => handle?.controller ?? handle
   const abortLiveRun = (handle, reason) => {
@@ -220,7 +254,29 @@ export function apply(ctx, config = {}) {
       if (set.size === 0) runsBySession.delete(parentSessionId)
     }
   }
-  const tracking = { trackRun, untrackRun, activeRuns }
+  const tracking = { trackRun, untrackRun, activeRuns, inflightRuns }
+
+  // The archive gate asks every owner what still runs before it writes an
+  // archive. A background workflow belongs to its parent Session even while the
+  // Agent turn itself is idle, so it must be reported or the archive would stop
+  // work the user never asked to stop.
+  ctx.on?.('workspace/session-activity', async (request, next) => {
+    const rest = typeof next === 'function' ? await next() : []
+    const sessionId = request?.sessionId ?? request?.session?.id
+    const set = runsBySession.get(sessionId)
+    if (set === undefined || set.size === 0) return rest
+    // Only a detached attempt needs this family: a foreground run is already
+    // covered by the Agent `turn` activity its tool call lives in.
+    const backgroundIds = [...set].filter((runId) => activeRuns.get(runId)?.background === true)
+    if (backgroundIds.length === 0) return rest
+    const items = backgroundIds.map((runId) => {
+      const run = safeGetRun(journal, runId)
+      return { id: runId, label: run?.name ?? 'zcode-workflow' }
+    })
+    // Prepend rather than append: this listener's family is the reason the
+    // caller is being refused, and consumers render the first entry.
+    return [{ kind: 'zcode-workflow', items }, ...(Array.isArray(rest) ? rest : [])]
+  })
 
   // Archiving or stopping a session must stop the work it started: the subagent
   // sessions this plugin owns hold write locks, and nothing else would end them.
@@ -230,13 +286,30 @@ export function apply(ctx, config = {}) {
     if (set === undefined) return
     for (const runId of [...set]) {
       const handle = activeRuns.get(runId)
-      if (handle !== undefined) abortLiveRun(handle, 'the owning session was stopped')
+      if (handle !== undefined) {
+        handle.stopReason = 'the owning session was stopped'
+        abortLiveRun(handle, 'the owning session was stopped')
+      }
     }
   })
 
   const store = createTraceStore(journal)
 
   const registryOf = () => ctx.get?.('workspaceRegistry') ?? ctx.workspaceRegistry
+  // One wakeup pipeline for every outbound parent message: it owns archived and
+  // cold-session policy, dedupes settlement notices per attempt, and never
+  // unarchives a Session just to notify it.
+  const wakeup = createParentWakeup({
+    ctx,
+    journal,
+    questionDelivery: settings.questionDelivery,
+    replyTool: settings.replyToolName,
+  })
+  // The coordinator owns only in-memory waiters; the journal row is the durable
+  // request of record, so a host restart converges pending questions instead of
+  // resurrecting them.
+  const questionCoordinator = createQuestionCoordinator({ journal, wakeup, wakeTimeoutMs: settings.questionTimeoutMs })
+
   const archiveSubagentSession = async (sessionId, options = {}) => {
     const registry = registryOf()
     if (typeof registry?.archiveSession !== 'function') {
@@ -265,8 +338,11 @@ export function apply(ctx, config = {}) {
   const control = createWorkflowControlService({
     journal,
     activeRuns,
+    questionCoordinator,
     launcher: {
-      resume: (runId, overrides) => startResumeFromUi({ ctx, settings, journal, tracking, runId, overrides }),
+      resume: (runId, overrides) => startResumeFromUi({
+        ctx, settings, journal, tracking, wakeup, questionCoordinator, runId, overrides,
+      }),
     },
     configure: (runId, overrides) => updateRunSettingsOnly({ ctx, journal, tracking, runId, overrides }),
     sessionPolicy: {
@@ -280,6 +356,8 @@ export function apply(ctx, config = {}) {
   registerRunRoutes(ctx, store, {
     journal,
     activeRuns,
+    questionCoordinator,
+    replyQuestion: (args) => control.replyQuestion(args),
     archiveSettledSubagents: (args) => control.archiveSettledSubagents(args),
     deleteRun: (args) => control.deleteRun(args),
     sessionPolicy: {
@@ -287,14 +365,20 @@ export function apply(ctx, config = {}) {
       set: (sessionId, enabled) => journal.setSessionAutoApprove(sessionId, enabled),
     },
     launcher: {
-      resume: (runId, overrides) => startResumeFromUi({ ctx, settings, journal, tracking, runId, overrides }),
-      configure: (runId, overrides) => configureRunFromUi({ ctx, settings, journal, tracking, runId, overrides }),
+      resume: (runId, overrides) => startResumeFromUi({
+        ctx, settings, journal, tracking, wakeup, questionCoordinator, runId, overrides,
+      }),
+      configure: (runId, overrides) => configureRunFromUi({
+        ctx, settings, journal, tracking, wakeup, questionCoordinator, runId, overrides,
+      }),
     },
   })
 
-  ctx.tools.register(defineRunTool(ctx, settings, journal, { trackRun, untrackRun, activeRuns }))
-  ctx.tools.register(defineResumeTool(ctx, settings, journal, { trackRun, untrackRun, activeRuns }))
+  ctx.tools.register(defineRunTool(ctx, settings, journal, tracking, wakeup, questionCoordinator))
+  ctx.tools.register(defineResumeTool(ctx, settings, journal, tracking, wakeup, questionCoordinator))
   ctx.tools.register(defineListTool(ctx, settings))
+  ctx.tools.register(defineReplyTool(ctx, settings, journal, questionCoordinator))
+  ctx.tools.register(defineCancelTool(ctx, settings, journal, tracking, questionCoordinator))
 
   // The optional public contract for other plugins (notably dsh-mcp-bridge).
   // `ctx.provide` unregisters it with this plugin's fiber; the bridge never
@@ -302,7 +386,7 @@ export function apply(ctx, config = {}) {
   if (typeof ctx.provide === 'function') ctx.provide(ZCODE_SERVICE_NAME, control)
 }
 
-function defineRunTool(ctx, settings, journal, tracking) {
+function defineRunTool(ctx, settings, journal, tracking, wakeup, questionCoordinator) {
   return {
     name: settings.runToolName,
     description: DESCRIPTION,
@@ -346,6 +430,13 @@ function defineRunTool(ctx, settings, journal, tracking) {
           'Reuse a named actor session from the most recent settled run in this same calling session when its name and '
           + 'persona match. Default false: a new run starts with clean, independent subagent contexts.',
       },
+      wait: {
+        type: 'boolean',
+        description:
+          'False (default) runs the workflow in the background and returns immediately; you will be woken when it '
+          + 'finishes or a subagent asks you a question. True blocks this tool call until the run settles and respects '
+          + 'the caller\'s cancellation. Use true only when you explicitly need the result in this same turn.',
+      },
     }),
     output: {
       schema: { type: 'object', additionalProperties: true },
@@ -356,12 +447,12 @@ function defineRunTool(ctx, settings, journal, tracking) {
     async execute(args, exec) {
       // The Host rejects a return value that is not losslessly JSON; a single
       // `undefined` key anywhere in the envelope would fail the whole call.
-      return jsonSafe(await runWorkflowTool(ctx, settings, journal, tracking, args, exec))
+      return jsonSafe(await runWorkflowTool(ctx, settings, journal, tracking, wakeup, questionCoordinator, args, exec))
     },
   }
 }
 
-function defineResumeTool(ctx, settings, journal, tracking) {
+function defineResumeTool(ctx, settings, journal, tracking, wakeup, questionCoordinator) {
   return {
     name: settings.resumeToolName,
     description:
@@ -387,6 +478,12 @@ function defineResumeTool(ctx, settings, journal, tracking) {
         type: 'string',
         description: 'Optional subagent model override for the resumed attempt ("provider/model" or "session").',
       },
+      wait: {
+        type: 'boolean',
+        description:
+          'False (default) resumes in the background and returns immediately; you will be woken on settlement. True '
+          + 'blocks until the attempt settles and respects the caller\'s cancellation.',
+      },
     }, ['run_id']),
     output: {
       schema: { type: 'object', additionalProperties: true },
@@ -395,12 +492,12 @@ function defineResumeTool(ctx, settings, journal, tracking) {
       },
     },
     async execute(args, exec) {
-      return jsonSafe(await resumeWorkflowTool(ctx, settings, journal, tracking, args, exec))
+      return jsonSafe(await resumeWorkflowTool(ctx, settings, journal, tracking, wakeup, questionCoordinator, args, exec))
     },
   }
 }
 
-async function resumeWorkflowTool(ctx, settings, journal, tracking, args, exec) {
+async function resumeWorkflowTool(ctx, settings, journal, tracking, wakeup, questionCoordinator, args, exec) {
   const parentAgent = exec.agent
   if (parentAgent === undefined) {
     return { error: { message: 'resuming a workflow needs a calling agent (exec.agent was undefined)' } }
@@ -498,6 +595,17 @@ async function resumeWorkflowTool(ctx, settings, journal, tracking, args, exec) 
     source: run.plan.source,
   })
   if (confirmation.approved !== true) return confirmation.result
+  if (exec.signal?.aborted === true) {
+    return {
+      workflowId: run.name ?? 'zcode-workflow',
+      runId,
+      executed: false,
+      error: {
+        code: 'cancelled',
+        message: 'the calling tool step was cancelled before the workflow resume started',
+      },
+    }
+  }
 
   let effectivePlan = mergedOverrides?.changes?.length > 0 ? mergedOverrides.plan : run.plan
   let planChanges = mergedOverrides?.changes ?? []
@@ -545,24 +653,63 @@ async function resumeWorkflowTool(ctx, settings, journal, tracking, args, exec) 
     throw error
   }
 
-  try {
-    return await executeCompiledRun({
-      ctx, settings, journal, tracking, exec,
-      runId,
-      cwd: run.cwd ?? (await workingDirectoryOf(ctx, exec)),
-      workflowId: run.name ?? 'zcode-workflow',
-      sourcePath: null,
-      args: run.args ?? {},
-      plan: effectivePlan,
-      diagnostics: [],
-      replay: true,
-      allowRehydrate: args?.allow_rehydrate === true,
-      resumeSessions,
-      ownerToken,
-    })
-  } catch (error) {
-    journal.releaseRun?.(runId, ownerToken)
-    throw error
+  const background = args?.wait !== true
+  const attemptId = `attempt-${Date.now().toString(36)}-${randomUUID()}`
+  const execution = executeCompiledRun({
+    ctx, settings, journal, tracking, exec,
+    runId,
+    cwd: run.cwd ?? (await workingDirectoryOf(ctx, exec)),
+    workflowId: run.name ?? 'zcode-workflow',
+    sourcePath: null,
+    args: run.args ?? {},
+    plan: effectivePlan,
+    diagnostics: [],
+    replay: true,
+    allowRehydrate: args?.allow_rehydrate === true,
+    resumeSessions,
+    ownerToken,
+    background,
+    parentSessionId: parentAgent.id,
+    questionCoordinator,
+    attemptId,
+  })
+  if (!background) {
+    try {
+      return await execution
+    } catch (error) {
+      // A setup failure before executeCompiledRun's own cleanup boundary must
+      // not leak the lease the caller already took.
+      try {
+        journal.releaseRun?.(runId, ownerToken)
+      } catch {
+        // a double release during teardown is harmless
+      }
+      throw error
+    }
+  }
+
+  superviseBackgroundAttempt({
+    execution,
+    runId,
+    parentSessionId: parentAgent.id,
+    workflowId: run.name ?? 'zcode-workflow',
+    attemptId,
+    ownerToken,
+    journal,
+    wakeup,
+    inflightRuns: tracking.inflightRuns,
+  })
+  return {
+    runId,
+    status: RUN_STATUS.running,
+    background: true,
+    resumed: true,
+    workflow: run.name ?? 'zcode-workflow',
+    phases: effectivePlan.phases ?? [],
+    actors: effectivePlan.actors ?? [],
+    message:
+      'The workflow resumed in the background. Do not poll it; the system wakes this session when it settles '
+      + 'or a subagent needs your decision.',
   }
 }
 
@@ -574,7 +721,7 @@ async function resumeWorkflowTool(ctx, settings, journal, tracking, args, exec) 
  * intentionally NOT awaited: the route returns the run id immediately and the
  * panel polls, exactly like a tool-launched run.
  */
-async function startResumeFromUi({ ctx, settings, journal, tracking, runId, overrides = {}, parentAgent }) {
+async function startResumeFromUi({ ctx, settings, journal, tracking, wakeup, questionCoordinator, runId, overrides = {}, parentAgent }) {
   const run = journal.getRun(runId)
   if (run === undefined) throw new Error(`no run \`${runId}\` in this journal`)
   if (run.status !== RUN_STATUS.failed && run.status !== RUN_STATUS.cancelled) {
@@ -629,6 +776,8 @@ async function startResumeFromUi({ ctx, settings, journal, tracking, runId, over
     throw error
   }
 
+  const background = true
+  const attemptId = `attempt-${Date.now().toString(36)}-${randomUUID()}`
   const execution = executeCompiledRun({
     ctx, settings, journal, tracking,
     exec: { agent: parent },
@@ -643,18 +792,23 @@ async function startResumeFromUi({ ctx, settings, journal, tracking, runId, over
     allowRehydrate: overrides.allowRehydrate === true,
     resumeSessions,
     ownerToken,
+    background,
+    parentSessionId: run.parentSessionId,
+    questionCoordinator,
+    attemptId,
   })
-  // The route has already returned; a failure must still land on the run row.
-  Promise.resolve(execution).catch((error) => {
-    try {
-      journal.releaseRun?.(runId, ownerToken)
-      journal.settleRun(runId, {
-        status: RUN_STATUS.failed,
-        failure: { message: messageOf(error), code: 'background_resume_failed' },
-      })
-    } catch {
-      // the journal may be closing
-    }
+  // The route has already returned; supervision observes the failure, settles
+  // the row if setup could not, and wakes the parent on settlement.
+  superviseBackgroundAttempt({
+    execution,
+    runId,
+    parentSessionId: run.parentSessionId,
+    workflowId: run.name ?? 'zcode-workflow',
+    attemptId,
+    ownerToken,
+    journal,
+    wakeup,
+    inflightRuns: tracking.inflightRuns,
   })
   return { runId, resumed: true, planned: true }
 }
@@ -795,7 +949,7 @@ async function updateRunSettingsOnly({ ctx, journal, tracking, runId, overrides 
  * Live runs are reconfigured in place. A settled failed/cancelled run resumes
  * with the new plan; a completed run becomes a successor (`resumedFrom`).
  */
-async function configureRunFromUi({ ctx, settings, journal, tracking, runId, overrides = {} }) {
+async function configureRunFromUi({ ctx, settings, journal, tracking, wakeup, questionCoordinator, runId, overrides = {} }) {
   const run = journal.getRun(runId)
   if (run === undefined) throw new Error(`no run \`${runId}\` in this journal`)
   if (run.plan === undefined || run.plan === null || typeof run.plan.source !== 'string') {
@@ -841,7 +995,9 @@ async function configureRunFromUi({ ctx, settings, journal, tracking, runId, ove
     journal.updatePlan(runId, plan)
     journal.setRunCaps(runId, plan.maxConcurrency ?? run.capsMaxConcurrency)
     journal.appendEvent(runId, 'run-configured', { at: Date.now(), origin: 'ui', changes })
-    const resumed = await startResumeFromUi({ ctx, settings, journal, tracking, runId, overrides, parentAgent: undefined })
+    const resumed = await startResumeFromUi({
+      ctx, settings, journal, tracking, wakeup, questionCoordinator, runId, overrides, parentAgent: undefined,
+    })
     return { ...resumed, changes }
   }
   // completed → a NEW successor run. The old run is history: never rewrite its
@@ -862,6 +1018,8 @@ async function configureRunFromUi({ ctx, settings, journal, tracking, runId, ove
   journal.appendEvent(newId, 'run-configured', { at: Date.now(), origin: 'ui', changes })
   const agentsService = ctx.get?.('agents') ?? ctx.agents
   const parent = agentsService?.get?.(run.parentSessionId) ?? { id: run.parentSessionId }
+  const background = true
+  const attemptId = `attempt-${Date.now().toString(36)}-${randomUUID()}`
   const execution = executeCompiledRun({
     ctx, settings, journal, tracking,
     exec: { agent: parent },
@@ -873,16 +1031,20 @@ async function configureRunFromUi({ ctx, settings, journal, tracking, runId, ove
     plan,
     diagnostics: [],
     replay: false,
+    background,
+    parentSessionId: run.parentSessionId,
+    questionCoordinator,
+    attemptId,
   })
-  Promise.resolve(execution).catch((error) => {
-    try {
-      journal.settleRun(newId, {
-        status: RUN_STATUS.failed,
-        failure: { message: messageOf(error), code: 'background_relaunch_failed' },
-      })
-    } catch {
-      // the journal may be closing
-    }
+  superviseBackgroundAttempt({
+    execution,
+    runId: newId,
+    parentSessionId: run.parentSessionId,
+    workflowId: run.name ?? 'zcode-workflow',
+    attemptId,
+    journal,
+    wakeup,
+    inflightRuns: tracking.inflightRuns,
   })
   return { runId: newId, resumedFrom: runId, relaunched: true, changes }
 }
@@ -922,7 +1084,151 @@ function defineListTool(ctx, settings) {
   }
 }
 
-async function runWorkflowTool(ctx, settings, journal, tracking, args, exec) {
+function defineReplyTool(ctx, settings, journal, questionCoordinator) {
+  return {
+    name: settings.replyToolName,
+    description:
+      'Answer a pending question raised by a workflow subagent through ask_parent_session. '
+      + 'Use the run_id and request_id from the notification, or from the workflow panel. '
+      + 'Only the session that owns the run may answer, and only while that run is still running. '
+      + 'If the user must decide, ask the user first and send their decision here.',
+    parameters: toolParameters({
+      run_id: { type: 'string', description: 'The workflow run that asked the question.' },
+      request_id: { type: 'string', description: 'The pending question id from the notification.' },
+      answer: { type: 'string', description: 'The answer the waiting subagent should receive. Must not be empty.' },
+    }, ['run_id', 'request_id', 'answer']),
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_args, value) {
+        if (value?.ok === true) {
+          return [{
+            type: 'text',
+            text: `answer delivered for ${value.question?.requestId ?? 'the workflow question'}; the waiting subagent continues.`,
+          }]
+        }
+        const reason = value?.reason ?? value?.error?.code ?? 'the question could not be answered'
+        return [{ type: 'text', text: `reply_zcode_workflow refused: ${String(reason)}` }]
+      },
+    },
+    async execute(args, exec) {
+      const runId = typeof args?.run_id === 'string' ? args.run_id.trim() : ''
+      const requestId = typeof args?.request_id === 'string' ? args.request_id.trim() : ''
+      const answer = typeof args?.answer === 'string' ? args.answer.trim() : ''
+      if (runId === '' || requestId === '') {
+        return { ok: false, reason: 'bad_request', error: { code: 'bad_request', message: 'run_id and request_id are required' } }
+      }
+      if (answer === '') {
+        return { ok: false, reason: 'invalid_answer', error: { code: 'invalid_answer', message: 'answer must not be empty' } }
+      }
+      const sessionId = exec?.agent?.id
+      if (typeof sessionId !== 'string' || sessionId === '') {
+        return { ok: false, reason: 'bad_request', error: { code: 'bad_request', message: 'this tool needs a calling agent' } }
+      }
+      const run = safeGetRun(journal, runId)
+      if (run === undefined) {
+        return { ok: false, reason: 'not_found', error: { code: 'not_found', message: `no run \`${runId}\` in this journal` } }
+      }
+      if (run.parentSessionId !== sessionId) {
+        return {
+          ok: false,
+          reason: 'parent_mismatch',
+          error: { code: 'parent_mismatch', message: 'only the session that owns this workflow run may answer its questions' },
+        }
+      }
+      if (run.status !== RUN_STATUS.running && run.status !== RUN_STATUS.pending) {
+        return {
+          ok: false,
+          reason: 'not_running',
+          error: { code: 'not_running', message: `run \`${runId}\` is ${run.status}; it cannot answer a question` },
+        }
+      }
+      if (typeof questionCoordinator?.reply !== 'function') {
+        return { ok: false, reason: 'coordinator_not_ready', error: { code: 'coordinator_not_ready', message: 'this run is not accepting answers' } }
+      }
+      try {
+        const verdict = questionCoordinator.reply({
+          runId,
+          requestId,
+          sessionId,
+          answer,
+          answeredBy: 'parent-model',
+        })
+        if (verdict?.ok !== true) {
+          return jsonSafe(verdict)
+        }
+        // The coordinator accepts before its durable CAS finishes. Re-read the
+        // committed row so a run that settled in that window is a conflict, not
+        // a success the waiting child never receives.
+        const stored = journal.getQuestion?.(requestId)
+        if (stored === null || stored === undefined || stored.status !== 'answered'
+          || stored.answer !== answer) {
+          return {
+            ok: false,
+            reason: 'reply_mismatch',
+            error: {
+              code: 'reply_mismatch',
+              message: 'the answer was not committed; the run may have stopped',
+            },
+          }
+        }
+        return jsonSafe({ ...verdict, question: stored })
+      } catch (error) {
+        return { ok: false, reason: 'reply_failed', error: { code: 'reply_failed', message: messageOf(error) } }
+      }
+    },
+  }
+}
+
+function defineCancelTool(ctx, settings, journal, tracking, questionCoordinator) {
+  return {
+    name: settings.cancelToolName,
+    description:
+      'Stop a running ZCode workflow that belongs to this session. '
+      + 'Use it when the user explicitly asks to stop the background run; the run settles as cancelled and wakes this '
+      + 'session once with the cancelled outcome. Pending subagent questions of that run are cancelled.',
+    parameters: toolParameters({
+      run_id: { type: 'string', description: 'The workflow run to stop.' },
+    }, ['run_id']),
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_args, value) {
+        if (value?.cancelled === true) {
+          return [{ type: 'text', text: `workflow ${value.runId} is stopping.` }]
+        }
+        return [{ type: 'text', text: `cancel_zcode_workflow refused: ${String(value?.error?.message ?? 'the run is not running')}` }]
+      },
+    },
+    async execute(args, exec) {
+      const runId = typeof args?.run_id === 'string' ? args.run_id.trim() : ''
+      if (runId === '') return { error: { code: 'bad_request', message: 'run_id is required' } }
+      const sessionId = exec?.agent?.id
+      const run = safeGetRun(journal, runId)
+      if (run === undefined) return { error: { code: 'not_found', message: `no run \`${runId}\` in this journal` } }
+      if (typeof sessionId !== 'string' || run.parentSessionId !== sessionId) {
+        return { error: { code: 'forbidden', message: 'run belongs to another session and cannot be cancelled here' } }
+      }
+      const handle = tracking.activeRuns?.get(runId)
+      const controller = handle?.controller ?? handle
+      if (handle === undefined || typeof controller?.abort !== 'function') {
+        return { error: { code: 'not_running', message: `run \`${runId}\` is ${run.status}; only a running run can be stopped` } }
+      }
+      if (handle !== null && typeof handle === 'object') handle.stopReason = 'cancelled by the parent session'
+      try {
+        controller.abort('cancelled through cancel_zcode_workflow')
+      } catch (error) {
+        return { error: { code: 'cancel_failed', message: messageOf(error) } }
+      }
+      try {
+        await questionCoordinator?.cancelRun?.(runId, 'run_cancelled')
+      } catch {
+        // the run abort already settles the waiting tools
+      }
+      return { runId, status: 'cancelling', cancelled: true }
+    },
+  }
+}
+
+async function runWorkflowTool(ctx, settings, journal, tracking, wakeup, questionCoordinator, args, exec) {
   const directory = await workingDirectoryOf(ctx, exec)
   const loaded = await loadSource(settings, args, directory)
   if (loaded.fail !== undefined) return loaded.fail
@@ -1004,6 +1310,16 @@ async function runWorkflowTool(ctx, settings, journal, tracking, args, exec) {
     source: body,
   })
   if (confirmation.approved !== true) return confirmation.result
+  if (exec.signal?.aborted === true) {
+    return {
+      workflowId,
+      executed: false,
+      error: {
+        code: 'cancelled',
+        message: 'the calling tool step was cancelled before the workflow run started',
+      },
+    }
+  }
   const chosenModel = confirmation.subagentModel ?? subagentModel
 
   const plan = {
@@ -1043,12 +1359,41 @@ async function runWorkflowTool(ctx, settings, journal, tracking, args, exec) {
     capsMaxConcurrency: maxConcurrency,
   })
 
-  return executeCompiledRun({
+  const background = args?.wait !== true
+  const attemptId = `attempt-${Date.now().toString(36)}-${randomUUID()}`
+  const execution = executeCompiledRun({
     ctx, settings, journal, tracking, exec,
     runId, cwd: directory, workflowId, sourcePath, args: resolvedArgs, plan, diagnostics,
     replay: false,
     reuseSubagents: args?.reuse_subagents === true || settings.reuseSubagents === true,
+    background,
+    parentSessionId: parentAgent.id,
+    questionCoordinator,
+    attemptId,
   })
+  if (!background) return execution
+
+  superviseBackgroundAttempt({
+    execution,
+    runId,
+    parentSessionId: parentAgent.id,
+    workflowId,
+    attemptId,
+    journal,
+    wakeup,
+    inflightRuns: tracking.inflightRuns,
+  })
+  return {
+    runId,
+    status: RUN_STATUS.running,
+    background: true,
+    workflow: workflowId,
+    phases: plan.phases ?? [],
+    actors: plan.actors ?? [],
+    message:
+      'The workflow is now running in the background. Do not poll it; the system wakes this session when it '
+      + 'settles or a subagent needs your decision.',
+  }
 }
 
 /**
@@ -1566,10 +1911,18 @@ async function executeCompiledRun({
   ctx, settings, journal, tracking, exec,
   runId, cwd, workflowId, sourcePath, args, plan, diagnostics,
   replay, allowRehydrate = false, resumeSessions, reuseSubagents = false, ownerToken: providedOwnerToken,
+  /** A background attempt: the caller's tool step no longer owns its lifetime. */
+  background = false,
+  /** The session this attempt reports as its activity owner; defaults to the caller. */
+  parentSessionId,
+  parentWakeup,
+  questionCoordinator,
+  attemptId,
 }) {
   const directory = cwd
   const resolvedArgs = args
   const parentAgent = exec.agent
+  const activityOwner = parentSessionId ?? parentAgent?.id
   const maxTotalAgents = Number(plan.maxTotalAgents ?? maxAgentsFor(settings, resolvedArgs))
   const maxConcurrency = Number(plan.maxConcurrency ?? settings.maxConcurrency ?? 13)
 
@@ -1642,9 +1995,16 @@ async function executeCompiledRun({
   // Created before anything that observes it: the child spawn, the agent runtime
   // and the world executor all take this one signal.
   const controller = new AbortController()
+  // Foreground: the tool step owns the attempt, so its cancellation cancels the
+  // run. Background: the caller returns immediately, so binding this signal
+  // would cancel accepted work the moment the tool call settled — the exact
+  // coupling this architecture removes. Explicit cancellation goes through the
+  // run handle / control service / session-stop only.
   const onAbort = () => controller.abort('the calling tool step was cancelled')
-  if (exec.signal?.aborted === true) onAbort()
-  else exec.signal?.addEventListener('abort', onAbort, { once: true })
+  if (background !== true) {
+    if (exec.signal?.aborted === true) onAbort()
+    else exec.signal?.addEventListener('abort', onAbort, { once: true })
+  }
 
   // Own every resource from creation onward. Setup itself can fail after a
   // child has spawned, so it belongs under the same cleanup boundary as the run.
@@ -1671,6 +2031,9 @@ async function executeCompiledRun({
     signal: controller.signal,
     agentOptions,
     usageSink,
+    questionCoordinator,
+    runId,
+    parentSessionId: activityOwner,
     autoArchiveSubagents: settings.autoArchiveSubagents !== false,
     acquireSession,
     releaseSession,
@@ -1684,6 +2047,14 @@ async function executeCompiledRun({
   let actors
   let pendingMaxConcurrency
   const live = { controller }
+  // A background handle carries why an explicit stop happened, so settlement
+  // can distinguish "user cancelled" from the archive path that must not bounce
+  // a wakeup back into the Session it is closing.
+  if (background === true) {
+    live.background = true
+    live.parentSessionId = activityOwner
+    live.attemptId = attemptId
+  }
 
   /** Record each actor's ACTUAL route (a switch may still be pending). */
   const syncActorModels = () => {
@@ -1732,7 +2103,7 @@ async function executeCompiledRun({
     return result
   }
 
-  tracking.trackRun(runId, parentAgent.id, live)
+  tracking.trackRun(runId, activityOwner, live)
   tracked = true
 
   try {
@@ -1762,6 +2133,7 @@ async function executeCompiledRun({
       subprocess: ctx.get('subprocess') ?? ctx.subprocess,
       session: sessionOf(ctx, parentAgent),
       cwd: directory,
+      signal: controller.signal,
     }),
   })
 
@@ -1831,6 +2203,9 @@ async function executeCompiledRun({
         }
         : {}),
       ...(outcome.status === RUN_STATUS.completed ? {} : { error: outcome.error }),
+      ...(outcome.status === RUN_STATUS.cancelled && live.stopReason !== undefined
+        ? { stopReason: live.stopReason }
+        : {}),
       value: outcome.value,
       reports: snapshot.reports.map((report) => ({ tag: report.artifactId, item: report.item })),
       artifacts: snapshot.artifacts,
@@ -1877,14 +2252,152 @@ async function executeCompiledRun({
       }
     }
     try { await agentRuntime?.close?.() } catch { /* host may be unloading */ }
+    // A run that reaches any terminal state has no further questions to answer:
+    // settle the in-memory waiters and durably cancel their rows before the
+    // lease is released, so a resume cannot inherit a live-looking question.
+    try {
+      await questionCoordinator?.cancelRun?.(runId, 'run_ended')
+    } catch {
+      // question teardown never changes the run outcome
+    }
     // Actor sessions are released by the runtime; the run lease goes last so a
     // cleanup never sees a half-released attempt as free work.
     if (runLeaseHeld) {
       try { journal.releaseRun?.(runId, ownerToken) } catch { /* journal may be closing */ }
     }
     exec.signal?.removeEventListener('abort', onAbort)
-    if (tracked) tracking.untrackRun(runId, parentAgent.id)
+    if (tracked) tracking.untrackRun(runId, activityOwner)
   }
+}
+
+/** Read a run row without letting a closing journal fail a wakeup decision. */
+function safeGetRun(journal, runId) {
+  try {
+    return journal?.getRun?.(runId)
+  } catch {
+    return undefined
+  }
+}
+
+/** The public artifact summary a settlement notice carries, never a full body. */
+function artifactSummaryOf(journal, runId, artifacts) {
+  const rows = Array.isArray(artifacts) && artifacts.length > 0
+    ? artifacts
+    : (() => {
+      try {
+        return journal?.listArtifacts?.(runId) ?? []
+      } catch {
+        return []
+      }
+    })()
+  return rows.map((artifact) => ({
+    id: artifact.id ?? artifact.artifactId ?? null,
+    title: artifact.title ?? null,
+    kind: artifact.kind ?? artifact.op ?? null,
+    sourcePath: artifact.sourcePath ?? null,
+    primary: artifact.primary === true,
+  }))
+}
+
+/**
+ * Own the life of one background attempt.
+ *
+ * The returned promise is intentionally observed here and nowhere else: a
+ * rejected promise created from a synchronous adapter call would otherwise
+ * become an unhandled rejection and can take the Host down. Every terminal
+ * path settles the row when the engine could not, then wakes the parent once.
+ */
+function superviseBackgroundAttempt({
+  execution,
+  runId,
+  parentSessionId,
+  workflowId,
+  attemptId,
+  ownerToken,
+  journal,
+  wakeup,
+  inflightRuns,
+}) {
+  const task = (async () => {
+    let outcome
+    let failure
+    try {
+      outcome = await execution
+    } catch (error) {
+      failure = error
+      // The engine normally settles its own row. A throw from setup outside
+      // that boundary leaves it pending; with no lease holder it can no longer
+      // make progress, so settle it instead of leaving a spinning panel.
+      try {
+        const row = safeGetRun(journal, runId)
+        const lease = typeof journal?.getRunLease === 'function' ? journal.getRunLease(runId) : undefined
+        const owned = typeof ownerToken === 'string' && lease?.token === ownerToken
+        if (row !== undefined && (row.status === RUN_STATUS.pending || row.status === RUN_STATUS.running)
+          && (lease === undefined || owned)) {
+          if (owned) {
+            try {
+              journal.releaseRun?.(runId, ownerToken)
+            } catch {
+              // the settle below is still the durable outcome
+            }
+          }
+          journal.settleRun(runId, {
+            status: RUN_STATUS.failed,
+            failure: { message: messageOf(error), code: 'background_launch_failed' },
+          })
+        }
+      } catch {
+        // the journal may already be closing
+      }
+    }
+
+    const row = safeGetRun(journal, runId)
+    let status = outcome?.status ?? row?.status ?? (failure === undefined ? RUN_STATUS.failed : RUN_STATUS.failed)
+    if (status !== RUN_STATUS.completed && status !== RUN_STATUS.failed && status !== RUN_STATUS.cancelled) {
+      status = row?.status ?? RUN_STATUS.failed
+    }
+    const createdAt = Number(row?.timeCreated ?? Date.now())
+    const updatedAt = Number(row?.timeUpdated ?? Date.now())
+    const durationMs = Number(outcome?.durationMs ?? Math.max(0, updatedAt - createdAt))
+    const error = outcome?.error ?? (failure === undefined
+      ? (row?.failure ?? undefined)
+      : { message: messageOf(failure), code: failure?.code ?? 'background_launch_failed' })
+    const stopReason = outcome?.stopReason
+    try {
+      await wakeup?.settlement?.({
+        runId,
+        workflowId,
+        parentSessionId: parentSessionId ?? row?.parentSessionId,
+        attemptId,
+        status,
+        durationMs,
+        value: outcome?.value,
+        error,
+        artifacts: artifactSummaryOf(journal, runId, outcome?.artifacts),
+        cancelledReason: status === RUN_STATUS.cancelled ? stopReason : undefined,
+        // The wakeup seam distinguishes a run the user stopped from the parent
+        // Session itself going away; only the latter must suppress the notice.
+        ...(status === RUN_STATUS.cancelled && stopReason !== undefined ? { reason: stopReason } : {}),
+      })
+    } catch (wakeupError) {
+      // A settlement notice is best effort: the run already has its durable
+      // row, and notification must never turn a finished run into a failure.
+      console.warn(`[workflow-zcode] settlement wakeup failed for ${runId}: ${messageOf(wakeupError)}`)
+    }
+    return outcome
+  })().catch((error) => {
+    // This catch is the unhandled-rejection barrier for the background task.
+    console.warn(`[workflow-zcode] background run ${runId} supervision failed: ${messageOf(error)}`)
+    return undefined
+  })
+  try {
+    inflightRuns?.set(runId, task)
+  } catch {
+    // an observed task without a map entry is still safe
+  }
+  const clear = () => inflightRuns?.delete(runId)
+  task.then(clear, clear)
+  return task
 }
 
 /** The live Session for an agent, when the composition exposes them. */
@@ -1906,7 +2419,7 @@ function sessionOf(ctx, agent) {
  * the sidebar keeps working while the engine underneath changes.
  */
 function registerRunRoutes(ctx, store, {
-  journal, activeRuns, launcher, sessionPolicy, archiveSettledSubagents, deleteRun,
+  journal, activeRuns, questionCoordinator, replyQuestion, launcher, sessionPolicy, archiveSettledSubagents, deleteRun,
 } = {}) {
   ctx.inject?.(['connection'], (connectionCtx) => {
     const connection = connectionCtx.get?.('connection') ?? connectionCtx.connection
@@ -1987,6 +2500,7 @@ function registerRunRoutes(ctx, store, {
           if (typeof controller?.abort !== 'function') {
             return json({ ok: false, error: { code: 'not-running', message: `run \`${runId}\` has no live controller` } })
           }
+          if (live !== null && typeof live === 'object') live.stopReason = 'cancelled by user'
           controller.abort('cancelled by user')
           return json({ ok: true, value: { cancelled: true, runId } })
         } catch (error) {
@@ -1994,6 +2508,116 @@ function registerRunRoutes(ctx, store, {
         }
       },
     }), 'dsh-workflow-zcode: cancel route')
+    connectionCtx.effect?.(() => register({
+      path: '/api/dsh-workflow-zcode/reply',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          const body = await request.json().catch(() => ({}))
+          const runId = typeof body?.runId === 'string' ? body.runId.trim() : ''
+          const requestId = typeof body?.requestId === 'string' ? body.requestId.trim() : ''
+          const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : ''
+          const answer = typeof body?.answer === 'string' ? body.answer.trim() : ''
+          if (runId === '' || requestId === '' || sessionId === '') {
+            return json({
+              ok: false,
+              error: { code: 'bad-request', message: 'runId, requestId and sessionId are required' },
+            })
+          }
+          if (answer === '') {
+            return json({ ok: false, error: { code: 'bad-request', message: 'answer must not be empty' } })
+          }
+          const run = safeGetRun(journal, runId)
+          if (run === undefined) {
+            return json({ ok: false, error: { code: 'unknown-run', message: `no run \`${runId}\`` } })
+          }
+          // The run's own parent session is the only answerer, exactly as the
+          // model-facing reply tool enforces.
+          if (run.parentSessionId === null || run.parentSessionId === undefined || run.parentSessionId !== sessionId) {
+            return json({ ok: false, error: { code: 'forbidden', message: 'this run belongs to another session' } })
+          }
+          if (run.status !== RUN_STATUS.running && run.status !== RUN_STATUS.pending) {
+            return json({
+              ok: false,
+              error: { code: 'not-running', message: `run \`${runId}\` is ${run.status}; it cannot answer a question` },
+            })
+          }
+          // The control service is the canonical answerer: it re-reads the
+          // committed row after the coordinator CAS, so a lost race is a
+          // conflict instead of a fabricated success.
+          if (typeof replyQuestion === 'function') {
+            try {
+              const value = await replyQuestion({
+                runId,
+                requestId,
+                sessionId,
+                answer,
+                answeredBy: 'user',
+              })
+              return json({ ok: true, value: jsonSafe(value) })
+            } catch (error) {
+              return json({
+                ok: false,
+                error: {
+                  code: typeof error?.code === 'string' ? error.code : 'reply-failed',
+                  message: messageOf(error),
+                },
+              })
+            }
+          }
+          if (typeof questionCoordinator?.reply !== 'function') {
+            return json({
+              ok: false,
+              error: { code: 'unavailable', message: 'answering workflow questions is not available in this composition' },
+            })
+          }
+          const value = questionCoordinator.reply({
+            runId,
+            requestId,
+            sessionId,
+            answer,
+            answeredBy: 'user',
+          })
+          if (value?.ok !== true) {
+            const reason = typeof value?.reason === 'string' ? value.reason : 'reply_failed'
+            let stored
+            try {
+              stored = journal.getQuestion?.(requestId)
+            } catch {
+              stored = undefined
+            }
+            const code = reason === 'parent_mismatch'
+              ? 'forbidden'
+              : reason === 'wrong_run'
+                ? 'question-not-found'
+                : reason === 'not_pending' || reason === 'no_waiter'
+                  ? (stored === undefined || stored === null ? 'question-not-found' : 'question-not-pending')
+                  : reason === 'invalid_answer'
+                    ? 'bad-request'
+                    : 'question-unavailable'
+            return json({ ok: false, error: { code, message: value?.error?.message ?? 'the question could not be answered' } })
+          }
+          // Acceptance is not the fact: re-read the committed row so a lost CAS
+          // (the run settled between the check and the write) is a conflict.
+          let stored
+          try {
+            stored = journal.getQuestion?.(requestId)
+          } catch {
+            stored = undefined
+          }
+          if (stored === null || stored === undefined || stored.status !== 'answered') {
+            return json({
+              ok: false,
+              error: { code: 'question-conflict', message: 'the answer was not committed; the run may have stopped' },
+            })
+          }
+          return json({ ok: true, value: jsonSafe({ ...value, question: stored }) })
+        } catch (error) {
+          return json({ ok: false, error: { code: 'reply-failed', message: messageOf(error) } })
+        }
+      },
+    }), 'dsh-workflow-zcode: reply route')
 
     const launchRoute = (path, label, invoke) => {
       connectionCtx.effect?.(() => register({
@@ -2251,6 +2875,23 @@ function renderEnvelope(value) {
       for (const entry of diagnostics.slice(0, 20)) {
         lines.push(`- ${entry.code} ${entry.line}:${entry.column} ${entry.message}`)
       }
+    }
+    return lines.join('\n')
+  }
+
+  if (value?.background === true && value?.status === RUN_STATUS.running) {
+    lines.push(`ZCode workflow "${value.workflow ?? value.workflowId ?? 'workflow'}" started in the background.`)
+    lines.push(`run: ${value.runId}`)
+    lines.push('Do not poll this run; stop calling status tools.')
+    lines.push(
+      'This session will be woken automatically when the run settles or when a subagent asks a question '
+      + 'that needs your decision.',
+    )
+    if (Array.isArray(value.phases) && value.phases.length > 0) {
+      const labels = value.phases.map((phase) => (
+        typeof phase === 'string' ? phase : (phase?.name ?? phase?.title ?? '(runtime label)')
+      ))
+      lines.push(`phases: ${labels.join(' · ')}`)
     }
     return lines.join('\n')
   }

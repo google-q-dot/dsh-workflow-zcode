@@ -43,6 +43,81 @@ const stateOf = (status) => {
   return 'running'
 }
 
+/**
+ * One journal question row, normalised for the panel and the service contract.
+ *
+ * The projection is deliberately a pure copy: a missing field becomes `null`
+ * instead of being invented, and the lifecycle `status` is passed through
+ * unchanged (`pending` / `answered` / `cancelled`). The answer, the answering
+ * identity and the cancellation reason are the three facts that let the reader
+ * tell "the parent answered" from "the question died with its run".
+ *
+ * @param {object} row a `listQuestions` / `getQuestion` row
+ * @returns {object}
+ */
+export function projectQuestion(row) {
+  const source = row !== null && typeof row === 'object' ? row : {}
+  const status = typeof source.status === 'string' && source.status !== '' ? source.status : null
+  return {
+    requestId: source.requestId ?? null,
+    runId: source.runId ?? null,
+    parentSessionId: source.parentSessionId ?? null,
+    actorSiteId: source.actorSiteId ?? null,
+    actorOrdinal: Number.isSafeInteger(source.actorOrdinal) ? source.actorOrdinal : null,
+    actorName: source.actorName ?? null,
+    childSessionId: source.childSessionId ?? null,
+    question: source.question ?? null,
+    context: source.context ?? null,
+    options: Array.isArray(source.options) ? source.options : null,
+    status,
+    answer: source.answer ?? null,
+    answeredBy: source.answeredBy ?? null,
+    reason: source.reason ?? null,
+    timeCreated: Number.isFinite(source.timeCreated) ? source.timeCreated : null,
+    timeUpdated: Number.isFinite(source.timeUpdated) ? source.timeUpdated : null,
+  }
+}
+
+/**
+ * Every question of one run, in creation order, plus the still-pending subset.
+ *
+ * A journal written by an older build (or a test double that has not grown the
+ * question API yet) reports no questions rather than pretending the run has
+ * none; the arrays are always present so a consumer never has to guard.
+ *
+ * @param {object} journal an open journal or a compatible double
+ * @param {string} runId
+ * @returns {{questions: object[], pendingQuestions: object[]}}
+ */
+export function projectRunQuestions(journal, runId) {
+  if (journal === null || typeof journal !== 'object' || typeof journal.listQuestions !== 'function') {
+    return { questions: [], pendingQuestions: [] }
+  }
+  const rows = journal.listQuestions(runId)
+  if (!Array.isArray(rows)) return { questions: [], pendingQuestions: [] }
+  const questions = [...rows]
+    .sort((left, right) => {
+      const leftAt = Number.isFinite(left?.timeCreated) ? left.timeCreated : 0
+      const rightAt = Number.isFinite(right?.timeCreated) ? right.timeCreated : 0
+      if (leftAt !== rightAt) return leftAt - rightAt
+      // ASCII compare, not `localeCompare`: the projection must not change with
+      // the host's locale.
+      const leftId = String(left?.requestId ?? '')
+      const rightId = String(right?.requestId ?? '')
+      return leftId < rightId ? -1 : leftId > rightId ? 1 : 0
+    })
+    .map(projectQuestion)
+  return {
+    questions,
+    pendingQuestions: questions.filter((question) => question.status === 'pending'),
+  }
+}
+
+/** How many questions of one run still need an answer. */
+export function pendingQuestionCountOf(journal, runId) {
+  return projectRunQuestions(journal, runId).pendingQuestions.length
+}
+
 /** The result preview a collapsed card shows before it is expanded. */
 function previewOf(result) {
   if (result === undefined) return undefined
@@ -249,6 +324,9 @@ export function createTraceStore(journal) {
           phases: journal.listEvents(run.id).filter((event) => event.type === 'phase-entered').length,
           nodes: asks.length,
           worldSteps: nodes.filter((node) => WORLD_KINDS.has(node.kind)).length,
+          // The panel badges a run that is waiting on its parent, so the count
+          // is part of the list row instead of a second call per run.
+          pendingQuestionCount: pendingQuestionCountOf(journal, run.id),
           ...(run.failure?.message === undefined ? {} : { failure: String(run.failure.message).slice(0, 200) }),
           resumeCount: run.resumeCount ?? 0,
         }
@@ -270,6 +348,7 @@ export function createTraceStore(journal) {
       const actors = journal.listActors(runId)
       const events = journal.listEvents(runId)
       const artifacts = journal.listArtifacts(runId)
+      const { questions, pendingQuestions } = projectRunQuestions(journal, run.id)
 
       const actorNameOf = (siteId) => actors.find((actor) => actor.siteId === siteId)?.name ?? null
       const actorModelOf = (siteId) => actors.find((actor) => actor.siteId === siteId)?.resolvedModel ?? null
@@ -386,6 +465,10 @@ export function createTraceStore(journal) {
         })),
         nodes: projectedNodes,
         reports,
+        // Who the run is waiting on, and what it already answered. A settled
+        // question stays in `questions` so the panel can show the exchange.
+        questions,
+        pendingQuestions,
         artifacts: artifacts.map((artifact) => ({
           id: artifact.artifactId,
           op: artifact.kind,

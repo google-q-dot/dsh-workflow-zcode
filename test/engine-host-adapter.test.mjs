@@ -7,11 +7,17 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 
+import { openJournal } from '../src/engine/journal.mjs'
+import { createQuestionCoordinator } from '../src/engine/question-coordinator.mjs'
 import {
   createAgentRuntime,
   createChildProcess,
+  createHostExec,
   resolveChildAgentOptions,
   usageOfAssistantEvent,
   usageTokensOf,
@@ -80,6 +86,10 @@ function fixture({
   hangWhenIdle = false,
   selectThrows = false,
   resumeSelection,
+  questionCoordinator,
+  runId,
+  parentSessionId,
+  signal,
 } = {}) {
   const ctx = fakeCtx()
   const sections = []
@@ -163,6 +173,10 @@ function fixture({
     cwd: '/work/project',
     agentOptions,
     usageSink,
+    questionCoordinator,
+    runId,
+    parentSessionId,
+    signal,
   })
   return {
     ctx, runtime, sections, tools, directories, turns, disposed,
@@ -688,4 +702,279 @@ test('hot model: setAgentOptions reports live=false on an old Host with live act
   assert.match(report.reason, /agent\.model/)
   assert.throws(() => kit.runtime.setAgentOptions('provider/model'), TypeError)
   kit.runtime.close()
+})
+
+/* -------------------------------------------------------------------------- */
+/* Parent questions: the child's ask_parent_session tool.                      */
+/* -------------------------------------------------------------------------- */
+
+function questionCoordinatorStub(overrides = {}) {
+  const calls = []
+  const cancelled = []
+  return {
+    calls,
+    cancelled,
+    async ask(input) {
+      calls.push(input)
+      return overrides.ask === undefined
+        ? { ok: true, requestId: 'qst-stub', answer: '好', answeredBy: 'user' }
+        : overrides.ask(input)
+    },
+    async cancelChild(runId, childSessionId, reason) {
+      cancelled.push({ runId, childSessionId, reason })
+      return { ok: true, cancelled: [] }
+    },
+  }
+}
+
+test('ask_parent_session: registered with the actor identity the pool declared', async () => {
+  const coordinator = questionCoordinatorStub()
+  const runSignal = new AbortController()
+  const kit = fixture({
+    questionCoordinator: coordinator,
+    runId: 'run-q',
+    parentSessionId: 'parent-session',
+    signal: runSignal.signal,
+  })
+  await kit.runtime.createActor({ sessionId: 'sess-q', name: '提问者', siteId: 'ask', ordinal: 2 })
+  const tool = kit.tools.find((entry) => entry.name === 'ask_parent_session')
+  assert.ok(tool !== undefined, 'a coordinator must offer ask_parent_session')
+  assert.equal(tool.parameters.type, 'object')
+  assert.deepEqual(tool.parameters.required, ['question'])
+  assert.deepEqual(Object.keys(tool.parameters.properties).sort(), ['context', 'options', 'question'])
+  assert.equal(tool.parameters.properties.options.type, 'array')
+  assert.equal(tool.parameters.properties.options.items.type, 'string')
+
+  const execSignal = new AbortController()
+  const result = await tool.execute(
+    { question: ' 继续吗？ ', context: ' 第一步已完成 ', options: ['继续', '停止'] },
+    { signal: execSignal.signal },
+  )
+  assert.deepEqual(result, { ok: true, requestId: 'qst-stub', answer: '好', answeredBy: 'user' })
+  assert.equal(coordinator.calls.length, 1)
+  const call = coordinator.calls[0]
+  assert.equal(call.runId, 'run-q')
+  assert.equal(call.parentSessionId, 'parent-session')
+  assert.equal(call.actorSiteId, 'ask')
+  assert.equal(call.actorOrdinal, 2)
+  assert.equal(call.actorName, '提问者')
+  assert.equal(call.childSessionId, 'sess-q')
+  assert.equal(call.question, '继续吗？')
+  assert.equal(call.context, '第一步已完成')
+  assert.deepEqual(call.options, ['继续', '停止'])
+  assert.equal(call.signal, execSignal.signal)
+  assert.equal(call.runSignal, runSignal.signal)
+  await kit.runtime.close()
+})
+
+test('ask_parent_session: an empty question is refused before the coordinator is called', async () => {
+  const coordinator = questionCoordinatorStub()
+  const kit = fixture({
+    questionCoordinator: coordinator, runId: 'run-q', parentSessionId: 'parent-session',
+  })
+  await kit.runtime.createActor({ sessionId: 'sess-empty', name: '空', siteId: 'ask', ordinal: 0 })
+  const tool = kit.tools.find((entry) => entry.name === 'ask_parent_session')
+  for (const args of [{}, { question: '' }, { question: '   ' }]) {
+    const result = await tool.execute(args, {})
+    assert.equal(result.ok, false)
+    assert.equal(result.error.code, 'invalid_question')
+  }
+  const badOptions = await tool.execute({ question: '问', options: ['ok', 3] }, {})
+  assert.equal(badOptions.error.code, 'invalid_question')
+  assert.equal(coordinator.calls.length, 0)
+  await kit.runtime.close()
+})
+
+test('ask_parent_session: the executor reports a failed question as JSON, never throws', async () => {
+  const coordinator = questionCoordinatorStub({
+    ask: async () => ({
+      ok: false,
+      requestId: 'qst-failed',
+      error: { code: 'wakeup_delivery_failed', message: 'parent-archived' },
+    }),
+  })
+  const kit = fixture({
+    questionCoordinator: coordinator, runId: 'run-q', parentSessionId: 'parent-session',
+  })
+  await kit.runtime.createActor({ sessionId: 'sess-f', name: '失败', siteId: 'ask', ordinal: 1 })
+  const tool = kit.tools.find((entry) => entry.name === 'ask_parent_session')
+  const result = await tool.execute({ question: '问一下' }, {})
+  assert.equal(result.ok, false)
+  assert.equal(result.error.code, 'wakeup_delivery_failed')
+  assert.match(result.error.message, /parent-archived/)
+  await kit.runtime.close()
+})
+
+test('ask_parent_session: absent without a coordinator or run identity', async () => {
+  const bare = fixture()
+  await bare.runtime.createActor({ sessionId: 'sess-bare', name: '无', siteId: 'ask', ordinal: 0 })
+  assert.equal(bare.tools.some((tool) => tool.name === 'ask_parent_session'), false)
+  await bare.runtime.close()
+
+  const coordinator = questionCoordinatorStub()
+  const noRun = fixture({ questionCoordinator: coordinator })
+  await noRun.runtime.createActor({ sessionId: 'sess-norun', name: '无运行', siteId: 'ask', ordinal: 0 })
+  assert.equal(noRun.tools.some((tool) => tool.name === 'ask_parent_session'), false)
+  await noRun.runtime.close()
+})
+
+test('ask_parent_session: dispose and close cancel that child waiter first', async () => {
+  const coordinator = questionCoordinatorStub()
+  const kit = fixture({
+    questionCoordinator: coordinator, runId: 'run-q', parentSessionId: 'parent-session',
+  })
+  const first = await kit.runtime.createActor({ sessionId: 'sess-1', name: '一', siteId: 'ask', ordinal: 1 })
+  await kit.runtime.createActor({ sessionId: 'sess-2', name: '二', siteId: 'ask', ordinal: 2 })
+
+  await kit.runtime.dispose(first)
+  assert.deepEqual(coordinator.cancelled, [
+    { runId: 'run-q', childSessionId: 'sess-1', reason: 'child_closed' },
+  ])
+  assert.deepEqual(kit.disposed, ['sess-1'], 'the child is disposed after its question is cancelled')
+
+  await kit.runtime.close()
+  assert.deepEqual(coordinator.cancelled.at(-1), {
+    runId: 'run-q', childSessionId: 'sess-2', reason: 'run_ended',
+  })
+})
+
+test('ask_parent_session: a resumed actor keeps its declared identity', async () => {
+  const coordinator = questionCoordinatorStub()
+  const kit = fixture({
+    questionCoordinator: coordinator, runId: 'run-q', parentSessionId: 'parent-session',
+  })
+  await kit.runtime.resumeActor({ sessionId: 'sess-resumed', name: '续', siteId: 'ask', ordinal: 7 })
+  const tool = kit.tools.find((entry) => entry.name === 'ask_parent_session')
+  assert.ok(tool !== undefined)
+  const result = await tool.execute({ question: '续跑吗？' }, {})
+  assert.equal(result.ok, true)
+  assert.equal(coordinator.calls.at(-1).actorSiteId, 'ask')
+  assert.equal(coordinator.calls.at(-1).actorOrdinal, 7)
+  assert.equal(coordinator.calls.at(-1).childSessionId, 'sess-resumed')
+  await kit.runtime.close()
+})
+
+test('ask_parent_session: a real coordinator round-trips through the journal', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-adapter-question-'))
+  const journal = openJournal({ file: join(dir, 'journal.db') })
+  journal.createRun({
+    id: 'run-int',
+    parentSessionId: 'parent-session',
+    cwd: '/work/project',
+    name: 'integration',
+    scriptText: 'return 1',
+    scriptHash: 'h',
+    plan: {},
+    args: {},
+  })
+  journal.markRunning('run-int')
+  let woke
+  const coordinator = createQuestionCoordinator({
+    journal,
+    wakeup: { question: async (row) => { woke = row; return { delivered: true } } },
+    wakeTimeoutMs: 0,
+  })
+  const kit = fixture({
+    questionCoordinator: coordinator, runId: 'run-int', parentSessionId: 'parent-session',
+  })
+  try {
+    await kit.runtime.createActor({ sessionId: 'sess-int', name: '集成', siteId: 'ask', ordinal: 0 })
+    const tool = kit.tools.find((entry) => entry.name === 'ask_parent_session')
+    const pending = tool.execute({ question: '集成问题', context: '集成背景' }, {})
+    await waitFor(() => woke !== undefined, 'the parent should be woken')
+
+    const accepted = coordinator.reply({
+      runId: 'run-int',
+      requestId: woke.requestId,
+      sessionId: 'parent-session',
+      answer: '集成答案',
+      answeredBy: 'user',
+    })
+    assert.equal(accepted.ok, true)
+    const result = await pending
+    assert.equal(result.ok, true)
+    assert.equal(result.requestId, woke.requestId)
+    assert.equal(result.answer, '集成答案')
+    assert.equal(journal.getQuestion(woke.requestId).status, 'answered')
+    assert.equal(journal.getQuestion(woke.requestId).answer, '集成答案')
+  } finally {
+    await kit.runtime.close()
+    await coordinator.close()
+    journal.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+/* -------------------------------------------------------------------------- */
+/* Host exec: the run signal must terminate the world child.                   */
+/* -------------------------------------------------------------------------- */
+
+function hostExecFixture({ onSpawn } = {}) {
+  let spawnSignal
+  const spawns = []
+  const exec = createHostExec({
+    sandbox: { confine: async (argv) => ({ argv }) },
+    sandboxPolicy: { resolve: () => ({ mode: 'danger-full-access' }) },
+    subprocess: {
+      spawn(spec) {
+        spawnSignal = spec.signal
+        spawns.push({ argv: spec.argv, cwd: spec.cwd })
+        const done = new Promise((resolve) => {
+          spec.signal?.addEventListener('abort', () => resolve({ exitCode: null }), { once: true })
+        })
+        const handle = {
+          done,
+          collected: {
+            stdout: { readFrom: () => ({ text: '', lossy: false }) },
+            stderr: { readFrom: () => ({ text: '', lossy: false }) },
+          },
+        }
+        onSpawn?.(handle, spec)
+        return handle
+      },
+    },
+    cwd: '/work/project',
+  })
+  return { exec, spawns, signal: () => spawnSignal }
+}
+
+test('createHostExec: a run abort terminates the world child and is not a timeout', async () => {
+  const kit = hostExecFixture()
+  const run = new AbortController()
+  const exec = createHostExec({
+    sandbox: { confine: async (argv) => ({ argv }) },
+    sandboxPolicy: { resolve: () => ({ mode: 'danger-full-access' }) },
+    subprocess: {
+      spawn(spec) {
+        kit.spawnSignal = spec.signal
+        return {
+          done: new Promise((resolve) => {
+            spec.signal?.addEventListener('abort', () => resolve({ exitCode: null }), { once: true })
+          }),
+          collected: {
+            stdout: { readFrom: () => ({ text: '', lossy: false }) },
+            stderr: { readFrom: () => ({ text: '', lossy: false }) },
+          },
+        }
+      },
+    },
+    cwd: '/work/project',
+    signal: run.signal,
+  })
+  const pending = exec(['echo', 'hi'])
+  await waitFor(() => kit.spawnSignal !== undefined, 'the child should be spawned')
+  assert.equal(kit.spawnSignal.aborted, false)
+  run.abort()
+  const result = await pending
+  assert.equal(kit.spawnSignal.aborted, true)
+  assert.equal(kit.spawnSignal.reason, 'run_aborted')
+  assert.equal(result.timedOut, undefined, 'a run abort is not a timeout')
+})
+
+test('createHostExec: a timeout still aborts the child and reports timedOut', async () => {
+  const kit = hostExecFixture()
+  const result = await kit.exec(['echo', 'hi'], { timeoutMs: 5 })
+  assert.equal(kit.signal().aborted, true)
+  assert.equal(kit.signal().reason, 'timeout')
+  assert.equal(result.timedOut, true)
 })

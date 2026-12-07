@@ -18,6 +18,8 @@
  * @module dsh-workflow-zcode/engine/control-service
  */
 
+import { projectQuestion, projectRunQuestions } from './trace-projection.mjs'
+
 /** Service name registered on the Cordis context. */
 export const ZCODE_SERVICE_NAME = 'zcodeWorkflow'
 
@@ -39,6 +41,29 @@ export class WorkflowServiceError extends Error {
 
 const RUNNING = new Set(['pending', 'running'])
 const MAX_LIMIT = 100
+
+/** Who may be recorded as the author of an answer. */
+const ANSWERED_BY = new Set(['user', 'parent-model'])
+
+/**
+ * Coordinator refusal → stable service error.
+ *
+ * The coordinator is the only authority on whether a question can still move;
+ * each refusal it can report has exactly one meaning for an external caller, so
+ * the mapping is explicit rather than an echo of the raw reason string.
+ */
+const REPLY_FAILURES = {
+  not_found: ['WORKFLOW_QUESTION_NOT_FOUND', 'no question is waiting under that id'],
+  no_waiter: ['WORKFLOW_QUESTION_NOT_PENDING', 'this question is no longer waiting for an answer'],
+  wrong_run: ['WORKFLOW_QUESTION_NOT_FOUND', 'this question belongs to a different workflow run'],
+  not_pending: ['WORKFLOW_QUESTION_NOT_PENDING', 'this question already settled'],
+  parent_mismatch: ['WORKFLOW_FORBIDDEN', 'only the session that owns this workflow run may answer its questions'],
+  invalid_answer: ['WORKFLOW_BAD_REQUEST', 'the answer was refused as invalid'],
+  reply_mismatch: ['WORKFLOW_QUESTION_CONFLICT', 'the question could not be answered because its run is no longer running'],
+  coordinator_not_ready: ['WORKFLOW_UNAVAILABLE', 'this workflow run is no longer answering questions'],
+  coordinator_closed: ['WORKFLOW_UNAVAILABLE', 'this workflow run is no longer answering questions'],
+  wakeup_delivery_failed: ['WORKFLOW_WAKEUP_FAILED', 'the parent session could not be woken for this question'],
+}
 
 function isObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -107,6 +132,9 @@ function runSummary(run, phase, nodeStats) {
  * @param {object} deps - engine bindings.
  * @param {object} deps.journal - open run journal.
  * @param {Map<string, {abort: Function}>} [deps.activeRuns] - live run controllers.
+ * @param {object} [deps.questionCoordinator] - the run's parent-question
+ *   coordinator; its `reply` method is the only authority that may answer a
+ *   question (it performs the durable compare-and-set).
  * @param {{resume?: Function}} [deps.launcher] - starts a resume (engine closure).
  * @param {Function} [deps.configure] - updates plan/caps only; must NOT start a run.
  * @param {{get: Function, set: Function}} [deps.sessionPolicy] - journal-backed policy.
@@ -116,6 +144,7 @@ function runSummary(run, phase, nodeStats) {
 export function createWorkflowControlService({
   journal,
   activeRuns = new Map(),
+  questionCoordinator,
   launcher = {},
   configure,
   sessionPolicy,
@@ -146,6 +175,25 @@ export function createWorkflowControlService({
     const nodes = journal.listNodes(run.id)
     const events = journal.listEvents(run.id)
     return { nodes, events }
+  }
+
+  /**
+   * Translate one coordinator refusal into a stable service error.
+   *
+   * The coordinator's own `reason` stays attached as `error.reason`, so a caller
+   * debugging a race can tell "settled already" from "run gone" without parsing
+   * the message text.
+   */
+  const replyFailure = (reason) => {
+    const mapped = REPLY_FAILURES[reason]
+    const error = mapped === undefined
+      ? new WorkflowServiceError(
+          'WORKFLOW_QUESTION_FAILED',
+          `the question could not be answered (${typeof reason === 'string' && reason !== '' ? reason : 'unknown reason'})`,
+        )
+      : new WorkflowServiceError(mapped[0], mapped[1])
+    error.reason = typeof reason === 'string' ? reason : null
+    return error
   }
 
   const TERMINAL = new Set(['completed', 'failed', 'cancelled'])
@@ -271,6 +319,7 @@ export function createWorkflowControlService({
       const artifacts = journal.listArtifacts(run.id)
       const nodeLimit = clampInt(maxNodes, 50, 1, 500)
       const eventLimit = clampInt(maxEvents, 50, 1, 500)
+      const projectedQuestions = projectRunQuestions(journal, run.id)
       const shownNodes = nodes.slice(-nodeLimit)
       const summary = runSummary(run, phaseOf(events, nodes), nodeStatsOf(nodes))
       const phases = []
@@ -281,6 +330,10 @@ export function createWorkflowControlService({
       return {
         ...summary,
         phases,
+        // The answerable questions travel with the run, and the pending subset
+        // is explicit so a reader never has to know the lifecycle vocabulary.
+        questions: projectedQuestions.questions,
+        pendingQuestions: projectedQuestions.pendingQuestions,
         nodes: shownNodes.map((node) => ({
           siteId: node.siteId,
           ordinal: node.ordinal,
@@ -358,6 +411,134 @@ export function createWorkflowControlService({
       }
       controller.abort('cancelled through the workflow service')
       return { runId: run.id, status: 'cancelling', cancelled: true }
+    },
+
+    /**
+     * Answer one pending parent question of a live run.
+     *
+     * This method is deliberately NOT the decision maker: every check below is
+     * a clear-early rejection for an obviously impossible call, and the final
+     * verdict — including the durable compare-and-set — belongs to the
+     * coordinator's `reply`. A caller can therefore never turn a stale read
+     * into an answer, and a coordinator refusal is surfaced as a stable
+     * `WorkflowServiceError` instead of a fabricated success.
+     *
+     * @param {object} input
+     * @param {string} input.runId
+     * @param {string} input.requestId
+     * @param {string} input.sessionId the run's parent session; only it may answer
+     * @param {string} input.answer the reply text
+     * @param {'user'|'parent-model'} [input.answeredBy='parent-model'] recorded
+     *   answer source: a human through the panel, or the parent model itself
+     * @returns {Promise<object>}
+     */
+    async replyQuestion({ runId, requestId, sessionId, answer, answeredBy = 'parent-model' } = {}) {
+      const run = runOrThrow(runId)
+      if (typeof sessionId !== 'string' || sessionId.trim() === '') {
+        throw new WorkflowServiceError('WORKFLOW_BAD_REQUEST', 'sessionId is required to answer a workflow question')
+      }
+      const caller = sessionId.trim()
+      // Strict ownership: unlike read operations, an answer must never be
+      // accepted for a legacy run whose parent session is unknown.
+      if (run.parentSessionId === null || run.parentSessionId === undefined || run.parentSessionId !== caller) {
+        throw new WorkflowServiceError('WORKFLOW_FORBIDDEN', `run \`${run.id}\` belongs to another session`)
+      }
+      if (!RUNNING.has(run.status)) {
+        throw new WorkflowServiceError(
+          'WORKFLOW_NOT_RUNNING',
+          `run \`${run.id}\` is ${run.status}; only a pending or running run can be answered`,
+        )
+      }
+      if (typeof requestId !== 'string' || requestId.trim() === '') {
+        throw new WorkflowServiceError('WORKFLOW_BAD_REQUEST', 'requestId is required')
+      }
+      const id = requestId.trim()
+      if (typeof answer !== 'string' || answer.trim() === '') {
+        throw new WorkflowServiceError('WORKFLOW_BAD_REQUEST', 'answer must be a non-empty string')
+      }
+      const text = answer.trim()
+      if (!ANSWERED_BY.has(answeredBy)) {
+        throw new WorkflowServiceError('WORKFLOW_BAD_REQUEST', 'answeredBy must be "user" or "parent-model"')
+      }
+      if (questionCoordinator === null || questionCoordinator === undefined
+        || typeof questionCoordinator.reply !== 'function') {
+        throw new WorkflowServiceError(
+          'WORKFLOW_UNAVAILABLE',
+          'answering workflow questions is not available in this composition',
+        )
+      }
+      if (typeof journal.getQuestion !== 'function') {
+        throw new WorkflowServiceError(
+          'WORKFLOW_UNAVAILABLE',
+          'the journal cannot look up workflow questions in this composition',
+        )
+      }
+      // Clear-early rejection only. The row read here is not the decision:
+      // another writer may settle the question between this read and the CAS,
+      // and the coordinator is what resolves that race.
+      const row = journal.getQuestion(id)
+      if (row === null || row === undefined) {
+        throw new WorkflowServiceError('WORKFLOW_QUESTION_NOT_FOUND', `no question \`${id}\` in this journal`)
+      }
+      if (typeof row.runId === 'string' && row.runId !== run.id) {
+        throw new WorkflowServiceError('WORKFLOW_QUESTION_NOT_FOUND', `question \`${id}\` belongs to another run`)
+      }
+      if (row.status !== 'pending') {
+        throw new WorkflowServiceError(
+          'WORKFLOW_QUESTION_NOT_PENDING',
+          `question \`${id}\` is ${row.status}; only a pending question can be answered`,
+        )
+      }
+      if (typeof row.parentSessionId === 'string' && row.parentSessionId !== caller) {
+        throw new WorkflowServiceError('WORKFLOW_FORBIDDEN', `question \`${id}\` belongs to another session`)
+      }
+
+      let verdict
+      try {
+        // `await` keeps this contract compatible with a coordinator that later
+        // becomes async, while a synchronous reply is handled unchanged.
+        verdict = await questionCoordinator.reply({
+          runId: run.id,
+          requestId: id,
+          sessionId: caller,
+          answer: text,
+          answeredBy,
+        })
+      } catch (error) {
+        throw new WorkflowServiceError('WORKFLOW_QUESTION_FAILED', `the question coordinator failed: ${messageOf(error)}`)
+      }
+      if (verdict === null || typeof verdict !== 'object') {
+        throw new WorkflowServiceError('WORKFLOW_QUESTION_FAILED', 'the question coordinator returned no verdict')
+      }
+      if (verdict.ok !== true) throw replyFailure(verdict.reason)
+
+      // The coordinator reports acceptance, but its durable CAS is the fact
+      // that decides whether THIS caller answered. Re-read the committed row:
+      // an answer that lost the race (or a run that settled between the read
+      // and the write) is a conflict, never a fabricated success.
+      const stored = journal.getQuestion(id)
+      if (stored === null || stored === undefined || stored.status !== 'answered') {
+        throw new WorkflowServiceError(
+          'WORKFLOW_QUESTION_CONFLICT',
+          `the answer to question \`${id}\` was not committed; another writer settled it or its run stopped`,
+        )
+      }
+      if (stored.answer !== text || stored.answeredBy !== answeredBy) {
+        throw new WorkflowServiceError(
+          'WORKFLOW_QUESTION_CONFLICT',
+          `question \`${id}\` was answered by another writer`,
+        )
+      }
+      const question = projectQuestion(stored)
+      return {
+        runId: run.id,
+        requestId: id,
+        sessionId: caller,
+        status: 'answered',
+        answered: true,
+        answeredBy,
+        question,
+      }
     },
 
     /** Resume a failed/cancelled run; optional overrides are applied first. */

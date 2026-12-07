@@ -278,7 +278,7 @@ export function createActorPool({
       const candidate = await runtime.claimReusableActor({ name, persona })
       if (typeof candidate === 'string' && candidate !== '') {
         try {
-          handle = await runtime.resumeActor({ sessionId: candidate, cwd, name, persona })
+          handle = await runtime.resumeActor({ sessionId: candidate, cwd, siteId, ordinal, name, persona })
           sessionId = handle?.sessionId ?? candidate
           reusedSessionId = sessionId
         } catch (error) {
@@ -292,7 +292,7 @@ export function createActorPool({
     } else if (recordedSessionId !== undefined && typeof runtime.resumeActor === 'function') {
       try {
         // Reattach: the actor's earlier turns are part of what a replay means.
-        handle = await runtime.resumeActor({ sessionId: recordedSessionId, cwd, name, persona })
+        handle = await runtime.resumeActor({ sessionId: recordedSessionId, cwd, siteId, ordinal, name, persona })
       } catch (error) {
         // Only a genuinely absent session may be replaced. An unarchive or
         // ownership failure must surface: rehydrating over it would silently
@@ -307,7 +307,7 @@ export function createActorPool({
         // would mint a NEW session under an OLD identity and make the journal
         // lie about which conversation the actor actually continued.
         const fresh = `${mintActorSessionId(runId, siteId, ordinal)}-h${Date.now().toString(36)}`
-        handle = await runtime.createActor({ sessionId: fresh, cwd, name, persona })
+        handle = await runtime.createActor({ sessionId: fresh, cwd, siteId, ordinal, name, persona })
         notify({
           type: 'actor-rehydrated',
           siteId,
@@ -317,7 +317,7 @@ export function createActorPool({
         })
       }
     } else {
-      handle = await runtime.createActor({ sessionId, cwd, name, persona })
+      handle = await runtime.createActor({ sessionId, cwd, siteId, ordinal, name, persona })
     }
     const actor = {
       ref,

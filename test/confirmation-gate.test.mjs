@@ -234,8 +234,10 @@ test('confirm gate: option 1 allows once and prompts again on the next call', ne
     })
     const exec = { agent: { id: 'sess-once' } }
 
-    const first = await harness.runTool.execute({ name: 'once-wf', script: SIMPLE_SCRIPT }, exec)
-    const second = await harness.runTool.execute({ name: 'once-wf', script: SIMPLE_SCRIPT }, exec)
+    // wait:true keeps the failed sandbox seam in the tool result; background is
+    // the 0.3 default and would return a running envelope before the spawn fail.
+    const first = await harness.runTool.execute({ name: 'once-wf', script: SIMPLE_SCRIPT, wait: true }, exec)
+    const second = await harness.runTool.execute({ name: 'once-wf', script: SIMPLE_SCRIPT, wait: true }, exec)
 
     assert.equal(askCount, 2)
     assert.equal(harness.counts().spawnCalls, 2)
@@ -273,13 +275,13 @@ test('confirm gate: option 2 approves session permanently (persisted across relo
     const sessB = { agent: { id: 'sess-b' } }
 
     // 1st run in sess-a prompts and grants session auto-approve.
-    const r1 = await harnessA.runTool.execute({ name: 'w1', script: SIMPLE_SCRIPT }, sessA)
+    const r1 = await harnessA.runTool.execute({ name: 'w1', script: SIMPLE_SCRIPT, wait: true }, sessA)
     assert.match(r1.error.message, /__sandbox_seam__/)
     assert.equal(askCount, 1)
     assert.equal(harnessA.counts().spawnCalls, 1)
 
     // 2nd run in sess-a skips prompt!
-    const r2 = await harnessA.runTool.execute({ name: 'w2', script: SIMPLE_SCRIPT }, sessA)
+    const r2 = await harnessA.runTool.execute({ name: 'w2', script: SIMPLE_SCRIPT, wait: true }, sessA)
     assert.match(r2.error.message, /__sandbox_seam__/)
     assert.equal(askCount, 1)
     assert.equal(harnessA.counts().spawnCalls, 2)
@@ -294,11 +296,11 @@ test('confirm gate: option 2 approves session permanently (persisted across relo
       },
     })
 
-    await harnessReloaded.runTool.execute({ name: 'w3', script: SIMPLE_SCRIPT }, sessA)
+    await harnessReloaded.runTool.execute({ name: 'w3', script: SIMPLE_SCRIPT, wait: true }, sessA)
     assert.equal(askCount, 1, 'sess-a must stay auto-approved after reload')
     assert.equal(harnessReloaded.counts().spawnCalls, 1)
 
-    await harnessReloaded.runTool.execute({ name: 'w4', script: SIMPLE_SCRIPT }, sessB)
+    await harnessReloaded.runTool.execute({ name: 'w4', script: SIMPLE_SCRIPT, wait: true }, sessB)
     assert.equal(askCount, 2, 'sess-b must still require confirmation')
     assert.deepEqual(seenSessions, ['sess-a', 'sess-b'])
 
@@ -310,7 +312,7 @@ test('confirm gate: option 2 approves session permanently (persisted across relo
         throw new Error('must not ask when confirmExecution === "never"')
       },
     })
-    const rNever = await neverHarness.runTool.execute({ name: 'w5', script: SIMPLE_SCRIPT }, { agent: { id: 'sess-c' } })
+    const rNever = await neverHarness.runTool.execute({ name: 'w5', script: SIMPLE_SCRIPT, wait: true }, { agent: { id: 'sess-c' } })
     assert.match(rNever.error.message, /__sandbox_seam__/)
     assert.equal(neverHarness.counts().spawnCalls, 1)
   } finally {
@@ -502,7 +504,7 @@ test('confirm gate: resume_zcode_workflow confirms before mutating journal and r
       },
     })
     const started = await allowHarness.resumeTool.execute(
-      { run_id: 'run-resumable', max_concurrency: 8 },
+      { run_id: 'run-resumable', max_concurrency: 8, wait: true },
       { agent: { id: 'sess-res' } },
     )
     assert.equal(resumeAskCount, 1)
@@ -511,7 +513,7 @@ test('confirm gate: resume_zcode_workflow confirms before mutating journal and r
 
     // A second run in the same session now skips confirmation too.
     const followUp = await allowHarness.runTool.execute(
-      { name: 'post-resume', script: SIMPLE_SCRIPT },
+      { name: 'post-resume', script: SIMPLE_SCRIPT, wait: true },
       { agent: { id: 'sess-res' } },
     )
     assert.equal(resumeAskCount, 1, 'session auto-approve set during resume applies to subsequent runs')
@@ -603,6 +605,11 @@ test('session-policy route and client revoke pill integrate cleanly', async () =
       },
       useCallback(fn) {
         return fn
+      },
+      // client.js reads its draft/refresh guards through refs; a plain object is
+      // enough for this render pass (the pill assertions never touch them).
+      useRef(initial) {
+        return { current: initial }
       },
     }
     const fetchStub = async (url, init) => {
@@ -710,7 +717,7 @@ test('confirm gate: choosing a catalog model before a run is recorded in the pla
       },
     })
 
-    const res = await harness.runTool.execute({ name: 'model-run', script: SIMPLE_SCRIPT }, { agent: { id: 'sess-model' } })
+    const res = await harness.runTool.execute({ name: 'model-run', script: SIMPLE_SCRIPT, wait: true }, { agent: { id: 'sess-model' } })
     assert.match(res.error.message, /__sandbox_seam__/)
 
     const journal = openJournal({ file })
@@ -741,7 +748,7 @@ test('confirm gate: a custom provider/model in question 2 is validated and appli
         ],
       }),
     })
-    const res = await harness.runTool.execute({ name: 'custom-model', script: SIMPLE_SCRIPT }, { agent: { id: 'sess-custom' } })
+    const res = await harness.runTool.execute({ name: 'custom-model', script: SIMPLE_SCRIPT, wait: true }, { agent: { id: 'sess-custom' } })
     assert.match(res.error.message, /__sandbox_seam__/)
 
     const journal = openJournal({ file })
@@ -842,7 +849,7 @@ test('confirm gate: an answer without question 2 keeps the resolved model', need
       ask: async () => ({ answers: [{ id: 'workflow_execution_confirm', selected: [CONFIRM_OPTIONS.once] }] }),
     })
     await harness.runTool.execute(
-      { name: 'legacy-answer', script: SIMPLE_SCRIPT, subagent_model: 'cpa/gpt-6' },
+      { name: 'legacy-answer', script: SIMPLE_SCRIPT, subagent_model: 'cpa/gpt-6', wait: true },
       { agent: { id: 'sess-legacy' } },
     )
     const journal = openJournal({ file })
@@ -903,7 +910,7 @@ test('confirm gate: a resume can switch the stored model before it runs', needsT
         }
       },
     })
-    const res = await harness.resumeTool.execute({ run_id: 'run-model-resume' }, { agent: { id: 'sess-model-res' } })
+    const res = await harness.resumeTool.execute({ run_id: 'run-model-resume', wait: true }, { agent: { id: 'sess-model-res' } })
     assert.match(res.error.message, /__sandbox_seam__/)
     assert.equal(res.executed, undefined)
 
@@ -954,7 +961,7 @@ test('confirm gate: a failing model catalog never blocks the card or the run', n
           }
         },
       })
-      const res = await harness.runTool.execute({ name: `catalog-fail-${index}`, script: SIMPLE_SCRIPT }, { agent: { id: `sess-cat-${index}` } })
+      const res = await harness.runTool.execute({ name: `catalog-fail-${index}`, script: SIMPLE_SCRIPT, wait: true }, { agent: { id: `sess-cat-${index}` } })
       assert.match(res.error.message, /__sandbox_seam__/)
     }
 
@@ -994,7 +1001,7 @@ test('confirm gate: question 2 can switch a pinned run back to the session model
       },
     })
     const res = await harness.runTool.execute(
-      { name: 'follow-session', script: SIMPLE_SCRIPT, subagent_model: 'cpa/gpt-6' },
+      { name: 'follow-session', script: SIMPLE_SCRIPT, subagent_model: 'cpa/gpt-6', wait: true },
       { agent: { id: 'sess-follow' } },
     )
     assert.match(res.error.message, /__sandbox_seam__/)
