@@ -293,6 +293,44 @@ test('cancel route: stops a live run, refuses a settled one, reports an unknown 
   assert.equal(bad.error.code, 'bad-request')
 })
 
+test('delete route archives through the service and passes the owning session', async () => {
+  const routes = new Map()
+  const ctx = {
+    inject: (deps, callback) => callback({
+      get: (name) => (name === 'connection'
+        ? { fetch: { register: (definition) => { routes.set(definition.path, definition); return () => {} } } }
+        : undefined),
+      effect: (fn) => { const dispose = fn(); return typeof dispose === 'function' ? dispose : () => {} },
+    }),
+    effect: (fn) => { const dispose = fn(); return typeof dispose === 'function' ? dispose : () => {} },
+  }
+  const store = {
+    readRun: async (runId) => (runId === 'done'
+      ? { status: 'completed', parentSessionId: 'sess-owner' }
+      : undefined),
+  }
+  const calls = []
+  registerRunRoutes(ctx, store, {
+    activeRuns: new Map(),
+    deleteRun: async (args) => {
+      calls.push(args)
+      return { deleted: true, archive: { sessions: [{ sessionId: 'sess-child', status: 'attempted' }] } }
+    },
+  })
+  const remove = routes.get('/api/dsh-workflow-zcode/delete')
+  assert.ok(remove !== undefined)
+  const response = await remove.fetch(new Request('http://local/delete', {
+    method: 'POST', body: JSON.stringify({ runId: 'done' }),
+  }))
+  const payload = JSON.parse(await response.text())
+  assert.equal(payload.ok, true)
+  assert.equal(payload.value.runId, 'done')
+  // With no caller session, the run's own parent is the scope, and the service
+  // (not the raw store) performs the archival + conditional delete.
+  assert.deepEqual(calls, [{ runId: 'done', sessionId: 'sess-owner' }])
+  assert.equal(payload.value.archive.sessions[0].status, 'attempted')
+})
+
 test('integration: a real projected run drills down to its real nodes', async () => {
   const { openJournal } = await import('../src/engine/journal.mjs')
   const { createTraceStore } = await import('../src/engine/trace-projection.mjs')

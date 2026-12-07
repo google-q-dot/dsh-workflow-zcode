@@ -185,6 +185,8 @@ export function createActorPool({
   const actors = new Map()
   /** ref → tail of that actor's FIFO, registered synchronously in `ask`. */
   const queues = new Map()
+  /** Close is registered synchronously, preventing later asks from entering. */
+  const closing = new Map()
   let created = 0
 
   /**
@@ -200,6 +202,7 @@ export function createActorPool({
   let active = 0
   let peak = 0
   let disposed = false
+  let disposePromise
   const waiters = []
   /** Admit queued turns, oldest first, while slots are free. */
   const pump = () => {
@@ -263,15 +266,38 @@ export function createActorPool({
     created += 1
 
     const recordedSessionId = resumeSessions?.get(ref)
-    const sessionId = recordedSessionId ?? mintActorSessionId(runId, siteId, ordinal)
+    let sessionId = recordedSessionId ?? mintActorSessionId(runId, siteId, ordinal)
+    let reusedSessionId
 
     let handle
-    if (recordedSessionId !== undefined && typeof runtime.resumeActor === 'function') {
+    // Cross-run reuse is opt-in and named-only: a claimed session from an
+    // earlier settled run with the same name and persona, never a shared live
+    // actor. The claim is released if the session turns out to be gone.
+    if (recordedSessionId === undefined && typeof runtime.claimReusableActor === 'function'
+      && typeof name === 'string' && name.trim() !== '') {
+      const candidate = await runtime.claimReusableActor({ name, persona })
+      if (typeof candidate === 'string' && candidate !== '') {
+        try {
+          handle = await runtime.resumeActor({ sessionId: candidate, cwd, name, persona })
+          sessionId = handle?.sessionId ?? candidate
+          reusedSessionId = sessionId
+        } catch (error) {
+          if (error?.code !== 'actor_session_missing' && error?.code !== 'actor_session_busy') throw error
+          if (typeof runtime.releaseActor === 'function') await runtime.releaseActor(candidate)
+        }
+      }
+    }
+    if (handle !== undefined) {
+      // The actor was resumed from an earlier run; the event below reports it.
+    } else if (recordedSessionId !== undefined && typeof runtime.resumeActor === 'function') {
       try {
         // Reattach: the actor's earlier turns are part of what a replay means.
         handle = await runtime.resumeActor({ sessionId: recordedSessionId, cwd, name, persona })
       } catch (error) {
-        if (allowRehydrate !== true) {
+        // Only a genuinely absent session may be replaced. An unarchive or
+        // ownership failure must surface: rehydrating over it would silently
+        // discard the actor's history and the archived state that blocked it.
+        if (error?.code !== 'actor_session_missing' || allowRehydrate !== true) {
           throw new Error(
             `the subagent session for ${ref} could not be resumed (${error instanceof Error ? error.message : String(error)}). `
             + 'Pass allow_rehydrate to continue with a fresh session, which loses that actor\'s earlier turns.',
@@ -307,16 +333,28 @@ export function createActorPool({
       handle,
       asks: 0,
     }
+    // A creation that only completed AFTER disposal (a queued ask that outlived
+    // the run) must not leave a live child behind: `dispose()` took its handle
+    // snapshot before this await finished, so this late owner disposes it.
+    if (disposed) {
+      // The disposal snapshot above was taken before this await finished, so
+      // this handle is not in it: the late owner releases it itself.
+      await runtime.dispose(handle).catch(() => {})
+      throw new Error('the actor pool is already disposed')
+    }
     actors.set(ref, actor)
     // Reattaching to an existing actor is not a creation: the event name is what
     // an operator reads to decide whether a resume kept or rebuilt the child.
     notify({
-      type: recordedSessionId === undefined ? 'actor-created' : 'actor-resumed',
+      type: reusedSessionId !== undefined
+        ? 'actor-reused'
+        : (recordedSessionId === undefined ? 'actor-created' : 'actor-resumed'),
       siteId,
       ordinal,
       name: actor.name,
       sessionId: actor.sessionId,
       ...(recordedSessionId === undefined ? {} : { previousSessionId: recordedSessionId }),
+      ...(reusedSessionId === undefined ? {} : { reused: true }),
     })
     return actor
   }
@@ -413,6 +451,8 @@ export function createActorPool({
     /** Create (or reuse) the actor and enqueue one ask on it. */
     ask({ siteId, ordinal, name, persona, instructions, schema }) {
       const ref = `${siteId}@${ordinal}`
+      if (disposed) return Promise.reject(new Error('the actor pool is already disposed'))
+      if (closing.has(ref)) return Promise.reject(Object.assign(new Error('the actor is closed'), { code: 'actor_closed' }))
       // The queue is registered SYNCHRONOUSLY, before any await: two asks issued
       // back to back for the same brand-new actor must serialize, and reading the
       // actor's own tail later would let both start at once.
@@ -441,6 +481,24 @@ export function createActorPool({
       // A rejected ask must not poison the queue for the next one.
       queues.set(ref, queued.catch(() => {}))
       return queued
+    },
+
+    /** Wait for accepted asks, then release only a handle this pool owns. */
+    close({ siteId, ordinal }) {
+      const ref = `${siteId}@${ordinal}`
+      const existing = closing.get(ref)
+      if (existing !== undefined) return existing
+      if (disposed) return disposePromise ?? Promise.resolve()
+      const previous = queues.get(ref) ?? Promise.resolve()
+      const closed = previous.then(async () => {
+        const actor = actors.get(ref)
+        if (actor === undefined || actor.disposed === true) return
+        actor.disposed = true
+        await runtime.dispose(actor.handle)
+      })
+      closing.set(ref, closed)
+      queues.set(ref, closed.catch(() => {}))
+      return closed
     },
 
     /**
@@ -497,21 +555,30 @@ export function createActorPool({
     },
 
     /** Tear down every child session this run owned. */
-    async dispose() {
+    dispose() {
+      if (disposePromise !== undefined) return disposePromise
       disposed = true
       for (const waiter of waiters.splice(0)) {
         waiter.reject(new Error('the run ended before this subagent turn could start'))
       }
-      const handles = [...actors.values()]
+      // The snapshot is atomic with respect to `actorFor`: a creation that is
+      // still awaiting `runtime.createActor` is not in the map yet, and sees
+      // `disposed` when it resumes, so it disposes its own handle instead of
+      // leaking it. No queue is drained here: a turn already waiting on the
+      // runtime must not postpone teardown (that is what `close` is for).
+      const handles = [...actors.values()].filter((actor) => actor.disposed !== true)
       actors.clear()
       queues.clear()
-      for (const actor of handles) {
-        try {
-          await runtime.dispose(actor.handle)
-        } catch {
-          // disposal is best effort: one stuck child must not strand the rest
+      disposePromise = (async () => {
+        for (const actor of handles) {
+          try {
+            await runtime.dispose(actor.handle)
+          } catch {
+            // disposal is best effort: one stuck child must not strand the rest
+          }
         }
-      }
+      })()
+      return disposePromise
     },
   }
 }

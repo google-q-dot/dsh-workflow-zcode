@@ -1479,10 +1479,12 @@ window.__ModuleLoader__.load({
     }
 
     /** All subagents of this run, merged from declarations and journal rows. */
-    function SubAgentRoster({ trace, onOpen }) {
+    function SubAgentRoster({ trace, onOpen, sessionId }) {
       const [open, setOpen] = useState(true)
       const [expanded, setExpanded] = useState(false)
       const [openError, setOpenError] = useState(undefined)
+      const [history, setHistory] = useState(undefined)
+      const [historyLoading, setHistoryLoading] = useState(false)
       const actors = Array.isArray(trace.actors) ? trace.actors : []
       const declared = Array.isArray(trace.declaredActors) ? trace.declaredActors : []
       const states = actorStatesOf(trace)
@@ -1521,8 +1523,24 @@ window.__ModuleLoader__.load({
             style: { ...S.actorRow, cursor: created ? 'pointer' : 'default', opacity: created ? 1 : 0.6 },
             onClick: created
               ? async () => {
-                const outcome = await openSubagentFromRoster(actor, onOpen)
-                if (outcome === 'failed') setOpenError(zh['panel.openSubagentFailed'])
+                setOpenError(undefined)
+                setHistory(undefined)
+                // Older Harnesses can still route into the child session; that
+                // navigation is best effort and never the read path, because an
+                // archived subagent has no address the Host will open.
+                if (typeof onOpen === 'function') {
+                  try {
+                    const pending = onOpen(actor)
+                    if (pending !== null && typeof pending?.then === 'function') pending.then(() => {}, () => {})
+                  } catch { /* navigation is optional */ }
+                }
+                setHistoryLoading(true)
+                try {
+                  const value = await callRoute('actor-history', { runId: trace.runId, childSessionId: actor.sessionId, sessionId })
+                  setHistory({ ...value, name: actor.name ?? actor.siteId ?? '子代理' })
+                } catch (error) {
+                  setOpenError(error?.message ?? String(error))
+                } finally { setHistoryLoading(false) }
               }
               : undefined,
             disabled: created !== true,
@@ -1545,6 +1563,16 @@ window.__ModuleLoader__.load({
                 : (created ? h(IconArrowUpRight, { key: 'go', size: 11 }) : null),
           ].filter(Boolean))
         })) : null,
+        open && historyLoading ? h('div', { key: 'loading', style: S.meta }, '正在读取只读日志…') : null,
+        open && history ? h('div', { key: 'history', 'data-testid': 'subagent-history', style: { borderTop: `1px solid ${T.borderSoft}`, paddingTop: 8 } }, [
+          h('div', { key: 'title', style: S.sectionTitle }, `${history.name} · 只读日志`),
+          history.omitted > 0 ? h('div', { key: 'omitted', style: S.meta }, `已省略较早的 ${history.omitted} 条`) : null,
+          ...(history.items ?? []).map((item, index) => h('div', { key: index, style: { marginTop: 8, fontSize: 12 } }, [
+            h('strong', { key: 'role' }, item.role),
+            h('pre', { key: 'text', style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: '4px 0' } }, `${item.text}${item.truncated ? '\n…（内容已截断）' : ''}`),
+          ])),
+          (history.items ?? []).length === 0 ? h('div', { key: 'empty', style: S.meta }, '没有可显示的消息') : null,
+        ].filter(Boolean)) : null,
         open && openError !== undefined
           ? h('div', { key: 'open-error', style: S.error, role: 'alert', 'data-testid': 'subagent-open-error' }, openError)
           : null,
@@ -1950,7 +1978,7 @@ window.__ModuleLoader__.load({
       ].filter(Boolean))
     }
 
-    function RunDetail({ trace, ctx, onCancel, onConfigure, onResume, onSelectRun, busy }) {
+    function RunDetail({ trace, ctx, sessionId, onCancel, onConfigure, onResume, onSelectRun, busy }) {
       const runKey = trace.runId ?? 'run'
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } }, [
         h(RunHeader, {
@@ -1961,7 +1989,7 @@ window.__ModuleLoader__.load({
         }),
         h(ArtifactSection, { key: `artifacts:${runKey}`, artifacts: trace.artifacts }),
         h(SubAgentRoster, {
-          key: `roster:${runKey}`, trace,
+          key: `roster:${runKey}`, trace, sessionId: sessionId ?? trace.parentSessionId,
           onOpen: (actor) => openSubagentSession({
             sessions: ctx?.get?.('sessions'),
             layout: ctx?.get?.('layout'),
@@ -2143,14 +2171,14 @@ window.__ModuleLoader__.load({
         if (!runId) return
         setBusy(true)
         try {
-          await callRoute('delete', { runId })
+          await callRoute('delete', { runId, sessionId: dialogSessionId })
           await loadRuns(true)
         } catch (failure) {
           setError(failure instanceof Error ? failure.message : String(failure))
         } finally {
           setBusy(false)
         }
-      }, [loadRuns])
+      }, [loadRuns, dialogSessionId])
 
       const revokeSessionAutoApprove = useCallback(async () => {
         if (sessionId === undefined) return
@@ -2235,7 +2263,7 @@ window.__ModuleLoader__.load({
           body.push(h('div', { key: `detail:${trace.runId}`, style: { display: 'flex', flexDirection: 'column', gap: 14 } }, [
             h(RunDetail, {
               key: `detail-inner:${trace.runId}`,
-              trace, ctx,
+              trace, ctx, sessionId: dialogSessionId,
               onCancel: stop, onResume: resume, busy,
               onConfigure: () => {
                 setConfigError(undefined)

@@ -208,7 +208,8 @@ export async function executeRun({
   // open the subagent session for that whole time.
   const unsubscribeActorSync = typeof actors.subscribe === 'function'
     ? actors.subscribe((event) => {
-      if (event.type === 'actor-created' || event.type === 'actor-resumed' || event.type === 'actor-rehydrated') {
+      if (event.type === 'actor-created' || event.type === 'actor-resumed'
+        || event.type === 'actor-rehydrated' || event.type === 'actor-reused') {
         syncActors()
       }
     })
@@ -275,6 +276,18 @@ export async function executeRun({
       }
     }
     try {
+      if (message.type === REQUEST.actorClose) {
+        // Closing is an explicit release, so it runs even on replay: a cached
+        // ask consumes no turn, and its actor must still be released here.
+        const actorSiteId = message.actorSiteId ?? 'actor#1'
+        const actorOrdinal = actorOrdinals.get(actorSiteId) ?? nextActorOrdinal(actorSiteId)
+        await actors.close({ siteId: actorSiteId, ordinal: actorOrdinal })
+        record('actor-closed', { siteId: actorSiteId })
+        emit({ type: 'actor-closed', siteId: actorSiteId })
+        reply({ ok: true, value: null })
+        return
+      }
+
       if (message.type === REQUEST.ask) {
         const siteId = message.siteId
         const ordinal = nextOrdinal(siteId)

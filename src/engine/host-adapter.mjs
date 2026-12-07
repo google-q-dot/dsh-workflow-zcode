@@ -74,13 +74,22 @@ export function messageText(message) {
  * @returns {{ provider?: string, model?: string, reasoningEffort?: unknown, maxTokens?: number, subagentDepth: number }}
  */
 export function resolveChildAgentOptions(parentAgent, defaults = {}) {
-  let config
+  let requestHeader
   try {
-    config = parentAgent?.session?.requestHeader?.()?.config
+    requestHeader = parentAgent?.session?.requestHeader?.()
   } catch {
-    config = undefined
+    requestHeader = undefined
   }
+  const config = requestHeader?.config
   const parentOptions = parentAgent?.options ?? {}
+  // The persisted header is the monotone floor; runtime options may only deepen
+  // it. Reading the epoch header above was not enough: it carries no depth.
+  const depths = [parentAgent?.session?.header?.delegationDepth ?? 0, parentOptions.subagentDepth ?? 0]
+  for (const depth of depths) {
+    if (!Number.isSafeInteger(depth) || depth < 0 || Object.is(depth, -0) || depth >= Number.MAX_SAFE_INTEGER) {
+      throw new TypeError('agent delegation depth must be a non-negative safe integer with room to increment')
+    }
+  }
   const provider = config?.provider ?? parentOptions.provider ?? defaults.provider
   const model = config?.model ?? parentOptions.model ?? defaults.model
   const reasoningEffort = config?.reasoningEffort ?? parentOptions.reasoningEffort
@@ -90,7 +99,7 @@ export function resolveChildAgentOptions(parentAgent, defaults = {}) {
     ...(model === undefined ? {} : { model }),
     ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
     ...(maxTokens === undefined ? {} : { maxTokens }),
-    subagentDepth: (parentOptions.subagentDepth ?? 0) + 1,
+    subagentDepth: Math.max(...depths) + 1,
   }
 }
 
@@ -421,6 +430,12 @@ export function createAgentRuntime({
   agentOptions,
   signal,
   usageSink,
+  autoArchiveSubagents = true,
+  /** Optional cross-process ownership claim / release for actor sessions. */
+  acquireSession,
+  releaseSession,
+  /** Optional: claim an archived actor session from a previous run for reuse. */
+  reuseActorSession,
   /** Optional initial policy: "session"/"provider/model"/policy object. */
   modelPolicy: initialModelPolicy,
 }) {
@@ -428,6 +443,36 @@ export function createAgentRuntime({
   const sessions = new Map()
   /** childSessionId → live actor record: its Agent, current route, and turn state. */
   const actors = new Map()
+  /** Sessions this runtime currently owns through the journal lease. */
+  const held = new Set()
+
+  const acquire = async (sessionId) => {
+    if (typeof acquireSession !== 'function') return
+    let result
+    try {
+      result = await acquireSession(sessionId)
+    } catch (error) {
+      const failure = new Error(`the actor session ${sessionId} could not be claimed: ${error instanceof Error ? error.message : String(error)}`)
+      failure.code = 'actor_session_busy'
+      throw failure
+    }
+    if (result === false || (result !== undefined && result !== null && typeof result === 'object' && result.acquired === false)) {
+      const failure = new Error(`the actor session ${sessionId} is already owned by another live workflow run`)
+      failure.code = 'actor_session_busy'
+      throw failure
+    }
+    held.add(sessionId)
+  }
+  const release = async (sessionId) => {
+    if (!held.delete(sessionId)) return
+    if (typeof releaseSession === 'function') {
+      try {
+        await releaseSession(sessionId)
+      } catch {
+        // An unverifiable release must not mask the actor's real outcome.
+      }
+    }
+  }
   /**
    * Creation options for actors created from now on.
    *
@@ -847,10 +892,32 @@ export function createAgentRuntime({
       // Resolve the route at CREATION time: a hot update between two actors must
       // reach the later one, and "session" must follow the parent as it is now.
       const options = effectiveAgentOptions()
-      const handle = await agents.create({
+      // One depth source for both the durable header metadata and the runtime
+      // option, exactly as the native child does — they must never disagree.
+      const childDepth = resolveChildAgentOptions(parentAgent).subagentDepth
+      // Match the native child metadata beyond the required depth: the child
+      // is an unseeded subagent of this exact parent and should inherit the
+      // parent's live composition rather than the Host default.
+      let parentPreset
+      try {
+        parentPreset = parentAgent?.ctx?.get?.('agentPresets')?.composedPreset?.(parentAgent.ctx)
+      } catch {
+        parentPreset = undefined
+      }
+      await acquire(sessionId)
+      let handle
+      try {
+        handle = await agents.create({
         sessionId,
-        meta: { cwd, parentSession: parentAgent.id, origin: 'subagent' },
-        ...(options === undefined ? {} : { agentOptions: options }),
+        meta: {
+          cwd,
+          parentSession: parentAgent.id,
+          origin: 'subagent',
+          delegationDepth: childDepth,
+          isSeeded: false,
+          ...(typeof parentPreset === 'string' && parentPreset !== '' ? { agentPreset: parentPreset } : {}),
+        },
+        agentOptions: { ...(options ?? {}), subagentDepth: childDepth },
         async setup(agentCtx, child) {
           // Standing instructions belong to the child's context, installed once.
           // `text` is the field the prompt assembler reads; `interpolate: false`
@@ -875,6 +942,10 @@ export function createAgentRuntime({
           registerChildTools(agentCtx, child, sessionId)
         },
       })
+      } catch (error) {
+        await release(sessionId)
+        throw error
+      }
       // The record's route is the source of truth for `resolved_model`: it is
       // updated by every runtime switch, so the journal never keeps a stale pin.
       const record = registerActor({ sessionId, name, handle, options })
@@ -885,6 +956,24 @@ export function createAgentRuntime({
         persona: persona ?? null,
         model: formatSelection(record.selection),
       }
+    },
+
+    /**
+     * Claim a session from an earlier settled run for reuse by this run. The
+     * caller resumes it with `resumeActor`; only a real absence falls back to a
+     * fresh session, never an ownership or unarchive failure.
+     */
+    async claimReusableActor({ name, persona }) {
+      if (typeof reuseActorSession !== 'function' || typeof name !== 'string' || name.trim() === '') return undefined
+      const sessionId = await reuseActorSession({ name, persona })
+      if (typeof sessionId !== 'string' || sessionId === '') return undefined
+      await acquire(sessionId)
+      return sessionId
+    },
+
+    /** Drop ownership of a session this run will not use (reuse fallback). */
+    async releaseActor(sessionId) {
+      await release(sessionId)
     },
 
     /**
@@ -902,10 +991,29 @@ export function createAgentRuntime({
       // A recorded `model/selection` outranks creation options in the Host, so
       // resume must re-assert the policy instead of assuming options won.
       const options = effectiveAgentOptions()
+      await acquire(sessionId)
+      // Unarchiving must succeed before the host can accept any resumed input.
+      // A missing registry, an unarchived id, or a build without the service are
+      // all safe no-ops; only a real failure blocks the resume, because the
+      // archive gate would otherwise swallow the input the resume exists for.
+      try {
+        await ctx.get?.('workspaceRegistry')?.unarchiveSession?.(sessionId)
+      } catch (error) {
+        // Not `actor_session_missing`: an unarchive failure is not proof the
+        // session is gone, so a pool must not rehydrate over it and lose history.
+        const failure = new Error(
+          `the actor session ${sessionId} could not be resumed because its unarchive failed: `
+          + (error instanceof Error ? error.message : String(error)),
+        )
+        failure.code = 'actor_unarchive_failed'
+        await release(sessionId)
+        throw failure
+      }
+      const childDepth = resolveChildAgentOptions(parentAgent).subagentDepth
       try {
         const handle = await agents.resume({
           resumeSessionId: sessionId,
-          ...(options === undefined ? {} : { agentOptions: options }),
+          agentOptions: { ...(options ?? {}), subagentDepth: childDepth },
           async setup(agentCtx, child) {
             if (personaText !== '') {
               agentCtx.systemPrompt.section({
@@ -935,7 +1043,16 @@ export function createAgentRuntime({
         const failure = new Error(
           `the actor session ${sessionId} could not be resumed: ${error instanceof Error ? error.message : String(error)}`,
         )
-        failure.code = 'actor_session_missing'
+        // Only a genuinely absent stored session may trigger rehydration; any
+        // other failure (ownership, migration, setup) must surface unchanged.
+        const name = error instanceof Error ? error.name : ''
+        const code = error !== null && typeof error === 'object' && typeof error.code === 'string' ? error.code : ''
+        failure.code = name === 'SessionPersistenceNotFoundError' || code === 'ENOENT' || code === 'SESSION_NOT_FOUND'
+          ? 'actor_session_missing'
+          : 'actor_resume_failed'
+        // A session that cannot be resumed is not held by this run; releasing
+        // lets a retry claim it once the real cause is fixed.
+        await release(sessionId)
         throw failure
       }
     },
@@ -1087,17 +1204,27 @@ export function createAgentRuntime({
       try {
         await handle.dispose()
       } catch {
-        // the agent may already be gone
+        // A failed release is not proof that the actor is inactive.
+        return
       }
+      if (autoArchiveSubagents !== false) {
+        try {
+          await ctx.get?.('workspaceRegistry')?.archiveSession?.(handle.sessionId)
+        } catch {
+          // Missing, unknown, or still-active sessions must not fail a run.
+        }
+      }
+      await release(handle.sessionId)
     },
 
-    /** Release the session subscription when the run ends. */
-    close() {
+    /** Release the session subscription and any still-held claims. */
+    async close() {
       try {
         off()
       } catch {
         // teardown is not an error
       }
+      for (const sessionId of [...held]) await release(sessionId)
     },
   }
 }

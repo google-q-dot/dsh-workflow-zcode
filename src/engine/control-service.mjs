@@ -119,6 +119,8 @@ export function createWorkflowControlService({
   launcher = {},
   configure,
   sessionPolicy,
+  archiveSubagentSession,
+  withActorSessionSafetyLock,
   version = ZCODE_SERVICE_VERSION,
 } = {}) {
   if (journal === undefined || journal === null) throw new TypeError('createWorkflowControlService needs a journal')
@@ -144,6 +146,96 @@ export function createWorkflowControlService({
     const nodes = journal.listNodes(run.id)
     const events = journal.listEvents(run.id)
     return { nodes, events }
+  }
+
+  const TERMINAL = new Set(['completed', 'failed', 'cancelled'])
+
+  // The lease is per session and cross-process (a SQLite row): acquiring it
+  // returns `{ acquired, value }`, and anything else is an unavailable lease.
+  // A session may be reused by a run that has not yet published its actors, so
+  // the only safe attribution is "every run that is not terminally settled owns
+  // every actor session it recorded". A live run whose row cannot be read is
+  // unknown, and unknown means nothing is archived for that batch.
+  const liveOccupancy = async () => {
+    const inventory = await journal.pruneRuns({ dryRun: true, protectedRunIds: [...activeRuns.keys()] })
+    if (!Array.isArray(inventory?.runs) || !Array.isArray(inventory?.skippedRuns)) {
+      throw new Error('incomplete run inventory')
+    }
+    const live = new Set(inventory.skippedRuns.map((row) => row.runId).filter((id) => typeof id === 'string'))
+    for (const id of activeRuns.keys()) live.add(id)
+    const occupied = new Set()
+    let unresolved = false
+    for (const id of live) {
+      const run = journal.getRun(id)
+      if (!run) { unresolved = true; continue }
+      for (const actor of journal.listActors(id)) {
+        if (typeof actor.sessionId === 'string' && actor.sessionId !== '') occupied.add(actor.sessionId)
+      }
+    }
+    return { live, occupied, unresolved }
+  }
+
+  // A dry run never claims a lease, because a claim writes journal state and a
+  // preview must not change anything. An actual archive claims the session
+  // lease, re-checks occupancy under it, and only then archives. Archiving is
+  // best effort: every failure becomes a per-session status, never a throw.
+  const archiveSession = async (sessionId, { dryRun, occupied }) => {
+    if (occupied.has(sessionId)) return { sessionId, status: 'in-use' }
+    if (dryRun) return { sessionId, status: 'candidate' }
+    if (typeof archiveSubagentSession !== 'function') return { sessionId, status: 'unavailable' }
+    if (typeof withActorSessionSafetyLock !== 'function') return { sessionId, status: 'safety-lock-unavailable' }
+    try {
+      const locked = await withActorSessionSafetyLock(sessionId, async () => {
+        const now = await liveOccupancy()
+        if (now.unresolved) return { status: 'in-use-or-uncertain' }
+        if (now.occupied.has(sessionId)) return { status: 'in-use' }
+        // Never stop the activity: an archive must not look like a cancellation.
+        const result = await archiveSubagentSession(sessionId, { stopActivity: false })
+        return { status: 'attempted', result }
+      })
+      if (locked === null || typeof locked !== 'object' || locked.acquired !== true) {
+        return { sessionId, status: 'lease-unavailable' }
+      }
+      const value = locked.value
+      if (value === null || typeof value !== 'object') return { sessionId, status: 'unknown' }
+      return { sessionId, ...value }
+    } catch (error) {
+      return { sessionId, status: 'skipped', error: messageOf(error) }
+    }
+  }
+
+  const archiveRunSessions = async (run, dryRun, seen) => {
+    const current = journal.getRun(run.id)
+    if (!current || !TERMINAL.has(current.status) || activeRuns.has(run.id)) {
+      return { runId: run.id, dryRun, sessions: [], skipped: 'active-or-unknown-run' }
+    }
+    const ids = [...new Set(journal.listActors(run.id).map((actor) => actor.sessionId).filter((id) => typeof id === 'string' && id !== ''))]
+    if (ids.length === 0) return { runId: run.id, dryRun, sessions: [] }
+    let occupancy
+    try {
+      occupancy = await liveOccupancy()
+    } catch (error) {
+      return {
+        runId: run.id,
+        dryRun,
+        sessions: ids.map((sessionId) => ({ sessionId, status: 'safety-check-failed' })),
+        error: messageOf(error),
+      }
+    }
+    if (occupancy.unresolved) {
+      return { runId: run.id, dryRun, sessions: ids.map((sessionId) => ({ sessionId, status: 'in-use-or-uncertain' })) }
+    }
+    const sessions = []
+    for (const sessionId of ids) {
+      // The same session can be shared across runs; archive it once per call.
+      if (seen?.has(sessionId)) {
+        sessions.push({ sessionId, status: 'duplicate' })
+        continue
+      }
+      sessions.push(await archiveSession(sessionId, { dryRun, occupied: occupancy.occupied }))
+      seen?.add(sessionId)
+    }
+    return { runId: run.id, dryRun, sessions }
   }
 
   const service = {
@@ -304,17 +396,73 @@ export function createWorkflowControlService({
       return { runId: run.id, ...value, resumed: false }
     },
 
+    /**
+     * Preview or safely archive actor sessions of one settled run, or of every
+     * settled run in one calling session when `runId` is omitted. Live runs are
+     * always skipped; a dry run writes nothing.
+     */
+    async archiveSettledSubagents({ runId, sessionId, dryRun = true } = {}) {
+      if (typeof dryRun !== 'boolean') throw new WorkflowServiceError('WORKFLOW_BAD_REQUEST', 'dryRun must be a boolean')
+      if (typeof runId === 'string' && runId.trim() !== '') {
+        const run = scoped(runOrThrow(runId), sessionId)
+        return archiveRunSessions(run, dryRun)
+      }
+      if (typeof sessionId !== 'string' || sessionId.trim() === '') {
+        throw new WorkflowServiceError(
+          'WORKFLOW_BAD_REQUEST',
+          'sessionId is required when sweeping every settled run of a session',
+        )
+      }
+      const inventory = await journal.pruneRuns({
+        dryRun: true,
+        sessionId: sessionId.trim(),
+        protectedRunIds: [...activeRuns.keys()],
+      })
+      const seen = new Set()
+      const runs = []
+      let archivedCount = 0
+      for (const item of inventory.runs ?? []) {
+        const run = journal.getRun(item.runId)
+        if (run === undefined || activeRuns.has(run.id) || !TERMINAL.has(run.status)) continue
+        const result = await archiveRunSessions(run, dryRun, seen)
+        if (result.skipped === undefined) archivedCount += 1
+        runs.push(result)
+      }
+      return {
+        dryRun,
+        runId: null,
+        sessionId: sessionId.trim(),
+        matchedCount: runs.length,
+        archivedCount: dryRun ? 0 : archivedCount,
+        runs,
+      }
+    },
+
     /** Remove one settled run and its journal rows. */
     async deleteRun({ runId, sessionId } = {}) {
       const run = scoped(runOrThrow(runId), sessionId)
-      if (activeRuns.has(run.id)) {
+      if (activeRuns.has(run.id) || RUNNING.has(run.status)) {
         throw new WorkflowServiceError('WORKFLOW_RUNNING', `run \`${run.id}\` is still running`)
       }
-      if (RUNNING.has(run.status)) {
-        throw new WorkflowServiceError('WORKFLOW_RUNNING', `run \`${run.id}\` is ${run.status}`)
+      const archive = await archiveRunSessions(run, false)
+      // Archiving awaits the host. A resume may have reopened the row meanwhile,
+      // so the status is re-checked immediately before the delete.
+      const latest = runOrThrow(run.id)
+      if (activeRuns.has(run.id) || RUNNING.has(latest.status)) {
+        throw new WorkflowServiceError('WORKFLOW_RUNNING', `run \`${run.id}\` is ${latest.status}`)
       }
-      const deleted = journal.deleteRun(run.id)
-      return { runId: run.id, deleted: Boolean(deleted) }
+      const conditional = typeof journal.deleteRunIfSettled === 'function'
+      const deleted = conditional
+        ? journal.deleteRunIfSettled(run.id)
+        : journal.deleteRun(run.id)
+      return {
+        runId: run.id,
+        deleted: Boolean(deleted),
+        archive,
+        // Without a conditional delete, the status re-check and the DELETE are
+        // two statements: a resume starting between them is not prevented here.
+        ...(conditional ? {} : { conditionalDelete: false, raceNote: 'status rechecked immediately before an unconditional journal.deleteRun' }),
+      }
     },
 
     /**
@@ -350,26 +498,61 @@ export function createWorkflowControlService({
       if (journal.pruneRuns === undefined) {
         throw new WorkflowServiceError('WORKFLOW_UNAVAILABLE', 'pruning is not available in this composition')
       }
+      const scope = {
+        ...(olderThanMs === undefined ? {} : { olderThanMs }),
+        ...(statuses === undefined ? {} : { statuses }),
+        ...(typeof sessionId === 'string' && sessionId.trim() !== '' ? { sessionId: sessionId.trim() } : {}),
+      }
+      const shape = (result, archives) => ({
+        dryRun: result.dryRun === true,
+        ...(archives === undefined ? {} : { archives }),
+        matchedCount: Number(result.matchedCount ?? 0),
+        deletedCount: Number(result.deletedCount ?? 0),
+        skippedActiveCount: Number(result.skippedActiveCount ?? 0),
+        runs: Array.isArray(result.runs) ? result.runs : [],
+        ...(Array.isArray(result.skippedRuns) ? { skippedRuns: result.skippedRuns } : {}),
+        ...(typeof result.freedBytes === 'number' ? { freedBytes: result.freedBytes } : {}),
+      })
       try {
-        const result = await journal.pruneRuns({
-          dryRun,
-          ...(olderThanMs === undefined ? {} : { olderThanMs }),
-          ...(statuses === undefined ? {} : { statuses }),
+        const preview = await journal.pruneRuns({
+          dryRun: true,
+          ...scope,
           ...(maxDelete === undefined ? {} : { maxDelete }),
-          ...(typeof sessionId === 'string' && sessionId.trim() !== '' ? { sessionId: sessionId.trim() } : {}),
-          // A run the host still holds a controller for is live work, whatever
-          // its row says. Never let a prune take it.
           protectedRunIds: [...activeRuns.keys()],
         })
-        return {
-          dryRun: result.dryRun === true,
-          matchedCount: Number(result.matchedCount ?? 0),
-          deletedCount: Number(result.deletedCount ?? 0),
-          skippedActiveCount: Number(result.skippedActiveCount ?? 0),
-          runs: Array.isArray(result.runs) ? result.runs : [],
-          ...(Array.isArray(result.skippedRuns) ? { skippedRuns: result.skippedRuns } : {}),
-          ...(typeof result.freedBytes === 'number' ? { freedBytes: result.freedBytes } : {}),
+        if (dryRun === true) return shape(preview)
+
+        // Inventory without the cap: every settled run the preview did not
+        // select must stay, because this call did not archive its sessions.
+        const inventory = await journal.pruneRuns({ dryRun: true, ...scope, protectedRunIds: [...activeRuns.keys()] })
+        const keep = new Set(activeRuns.keys())
+        const selected = new Set((preview.runs ?? []).map((item) => item.runId))
+        for (const item of inventory.runs ?? []) if (!selected.has(item.runId)) keep.add(item.runId)
+
+        const seen = new Set()
+        const archives = []
+        for (const item of preview.runs ?? []) {
+          const run = journal.getRun(item.runId)
+          if (run === undefined) { keep.add(item.runId); continue }
+          archives.push(await archiveRunSessions(run, false, seen))
+          const latest = journal.getRun(item.runId)
+          // A run reopened while its sessions were archived must keep its row;
+          // the next call decides again.
+          if (!latest || activeRuns.has(item.runId) || !TERMINAL.has(latest.status)) keep.add(item.runId)
         }
+
+        // A run settled while the archives ran was never archived here, so
+        // protect everything this call did not select, including new rows.
+        const late = await journal.pruneRuns({ dryRun: true, ...scope, protectedRunIds: [...keep] })
+        for (const item of late.runs ?? []) if (!selected.has(item.runId)) keep.add(item.runId)
+
+        const result = await journal.pruneRuns({
+          dryRun: false,
+          ...scope,
+          ...(maxDelete === undefined ? {} : { maxDelete }),
+          protectedRunIds: [...keep],
+        })
+        return shape(result, archives)
       } catch (error) {
         if (error instanceof WorkflowServiceError) throw error
         throw new WorkflowServiceError('WORKFLOW_BAD_REQUEST', messageOf(error))

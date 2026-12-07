@@ -21,6 +21,7 @@
 /** Request types the child may raise. */
 export const REQUEST = Object.freeze({
   ask: 'ask',
+  actorClose: 'actor-close',
   worldRead: 'world-read',
   publishArtifact: 'publish-artifact',
 })

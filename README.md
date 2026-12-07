@@ -17,6 +17,7 @@ A DeepSeek Harness (DSH) plugin that runs **ZCode `.dwf.ts` dynamic workflows**:
 - **Real concurrency control.** `maxConcurrency` caps simultaneous subagent turns (default 13); `maxTotalAgents` caps the lifetime number of subagents (default 200). Both are per run and can be changed from the panel.
 - **Pre-execution confirmation gate.** When `confirmExecution` is `'ask'` (default) and the Host exposes `userQuestions`, compiling/resuming a workflow previews phases, actors, commands and source before asking to: allow once, allow all workflows in the current session, decline, or submit revision feedback (persisted per session in SQLite and revocable from the sidebar panel). A second question selects the subagent model for this run: the current setting, follow-the-session, a route from the Host's model catalog, or a typed `provider/model`. An invalid route or a declined/revised answer leaves the journal untouched.
 - **Optional subagent model.** `subagentModel` follows the calling session by default, or pins a `provider/model`.
+- **Session lifecycle.** Each released actor session is archived by default once its handle is disposed, so a long-running workflow does not leave `sess_dwf-*` sessions in the list. `actor.close()` releases one role early; `reuse_subagents: true` may continue a *named* actor from a settled run in the same calling session. `zcodeWorkflow.archiveSettledSubagents({ sessionId, dryRun })` previews or archives leftover actor sessions of settled runs.
 - **Bulk cleanup of finished runs (0.2.4).** `pruneRuns` reclaims old finished runs — journal rows and artifact snapshots — while never touching a run that is still live. It reports by default and deletes only when asked.
 
 ### What's new in 0.2.4
@@ -29,7 +30,7 @@ A DeepSeek Harness (DSH) plugin that runs **ZCode `.dwf.ts` dynamic workflows**:
 
 | Tool | Purpose |
 | --- | --- |
-| `run_zcode_workflow` | Run a workflow from an inline `script` or a saved `path`. Supports `args`, `name`, `max_total_agents`, `max_concurrency`, `subagent_model` and `dry_run`. |
+| `run_zcode_workflow` | Run a workflow from an inline `script` or a saved `path`. Supports `args`, `name`, `max_total_agents`, `max_concurrency`, `subagent_model`, `reuse_subagents` and `dry_run`. |
 | `list_zcode_workflows` | List `.dwf.ts` files visible from the session (project `.zcode/workflows` and the global ZCode workflow directory), with their declared arguments. |
 | `resume_zcode_workflow` | Resume a failed or cancelled run, reusing completed nodes and recorded subagent sessions. |
 
@@ -47,6 +48,7 @@ The plugin registers a Cordis service named **`zcodeWorkflow`** (`version` 0.2.4
 | `configureRun({ runId, sessionId, maxConcurrency?, subagentModel? })` | Update plan/caps. **Never starts, stops, or replays a run.** A pending/running run is updated in place and its live handle applies the new window/model; completed runs are immutable. |
 | `deleteRun({ runId, sessionId })` | Remove one settled run and its journal rows. |
 | `pruneRuns({ dryRun?, olderThanMs?, statuses?, maxDelete?, sessionId? })` | Bulk-remove old finished runs (journal rows + artifact snapshots). See below. |
+| `archiveSettledSubagents({ runId?, sessionId, dryRun? })` | Preview or archive leftover `sess_dwf-*` sessions of a settled run, or every settled run in one session. Never touches a live run. |
 | `getSessionPolicy({ sessionId })` / `setSessionPolicy({ sessionId, autoApprove })` | Read/write the workflow auto-execution policy. |
 
 All control methods require the owning `sessionId`; a run whose `parentSessionId` differs answers `WORKFLOW_FORBIDDEN`. Failures carry a stable `WORKFLOW_*` code. The service is unregistered automatically when the plugin fiber unloads.
@@ -119,6 +121,8 @@ confirmExecution: 'ask'   # 'ask' | 'never'
 maxTotalAgents: 200
 maxConcurrency: 13
 subagentModel: ''          # '' or 'session' follows the calling session
+autoArchiveSubagents: true # archive each released actor session by default
+reuseSubagents: false      # opt-in: reuse a named actor from a settled run
 journalFile: ''            # '' -> ~/.dsh/zcode-workflow/runs.db
 globalWorkflowDir: ''      # '' -> ~/.zcode/workflows
 projectWorkflowDir: ''     # '' -> .zcode/workflows
@@ -158,6 +162,7 @@ MIT © qiaozhao
 - **真实并发控制**：`maxConcurrency` 限制同时进行的子代理轮次（默认 13）；`maxTotalAgents` 限制整个 run 创建的代理总数（默认 200）。两者都是 per-run 设置，并可在面板中修改。
 - **执行前确认门禁**：默认 `confirmExecution: 'ask'` 且宿主提供 `userQuestions` 服务时，编译/续跑前会先展示阶段、子代理、命令、参数与源码预览，供用户选择「允许这一次」「允许本 Session 自动执行」「拒绝执行」或「填写修改意见退回重写」（会话级自动执行持久化于 SQLite，并可在右侧栏面板一键关闭）。同一张卡片的第二个问题用于选择本次运行的子代理模型：当前设置、跟随会话、宿主机模型目录中的路由，或直接输入 `provider/model`。模型非法或选择拒绝/改写时，journal 不会被改动。
 - **可选子代理模型**：默认跟随发起会话的模型，也可以固定为某个 `provider/model`。
+- **会话生命周期**：actor 释放并完成 `handle.dispose()` 后默认自动归档其 `sess_dwf-*` 会话，长工作流不会把子代理会话留在列表里。`actor.close()` 可在阶段结束时提前释放某个角色；`reuse_subagents: true` 可按名字与 persona 复用同一调用会话下最近已结算 run 的具名 actor。`zcodeWorkflow.archiveSettledSubagents({ sessionId, dryRun })` 可预览或清理已结算 run 遗留的 actor 会话。
 - **批量清理已结束的运行（0.2.4）**：`pruneRuns` 可回收旧的已结束运行（journal 行与产物快照），且绝不碰还在进行中的运行。默认只报告不删除，需要显式要求才真正执行。
 
 ### 0.2.4 更新内容
@@ -170,13 +175,13 @@ MIT © qiaozhao
 
 | 工具 | 用途 |
 | --- | --- |
-| `run_zcode_workflow` | 用内联 `script` 或已保存的 `path` 运行工作流；支持 `args`、`name`、`max_total_agents`、`max_concurrency`、`subagent_model` 与 `dry_run`。 |
+| `run_zcode_workflow` | 用内联 `script` 或已保存的 `path` 运行工作流；支持 `args`、`name`、`max_total_agents`、`max_concurrency`、`subagent_model`、`reuse_subagents` 与 `dry_run`。 |
 | `list_zcode_workflows` | 列出当前会话可见的 `.dwf.ts`（项目 `.zcode/workflows` 与全局 ZCode 工作流目录），并返回声明的参数。 |
 | `resume_zcode_workflow` | 续跑失败或取消的运行，复用已完成节点与已记录的子代理会话。 |
 
 ### 服务契约（供其他插件使用）
 
-插件注册 Cordis 服务 **`zcodeWorkflow`**（`version` 0.2.4）。它是可选能力，本插件不依赖任何消费者；右侧栏、journal 与工具在没有消费者时照常工作。其他插件（如 `dsh-mcp-bridge`）通过 `ctx.get('zcodeWorkflow')` 发现它，不 import 本包。方法包括 `listRuns`、`getRun`、`progress`、`cancelRun`、`resumeRun`、`configureRun`（只改配置，绝不启动/停止/重放运行；运行中的 run 就地热更新）、`deleteRun`、`pruneRuns`、`getSessionPolicy`/`setSessionPolicy`。控制类方法必须带所属 `sessionId`；跨会话返回 `WORKFLOW_FORBIDDEN`，失败使用稳定的 `WORKFLOW_*` 错误码。插件卸载时服务自动注销。
+插件注册 Cordis 服务 **`zcodeWorkflow`**（`version` 0.2.4）。它是可选能力，本插件不依赖任何消费者；右侧栏、journal 与工具在没有消费者时照常工作。其他插件（如 `dsh-mcp-bridge`）通过 `ctx.get('zcodeWorkflow')` 发现它，不 import 本包。方法包括 `listRuns`、`getRun`、`progress`、`cancelRun`、`resumeRun`、`configureRun`（只改配置，绝不启动/停止/重放运行；运行中的 run 就地热更新）、`deleteRun`、`pruneRuns`、`archiveSettledSubagents`、`getSessionPolicy`/`setSessionPolicy`。控制类方法必须带所属 `sessionId`；跨会话返回 `WORKFLOW_FORBIDDEN`，失败使用稳定的 `WORKFLOW_*` 错误码。插件卸载时服务自动注销。
 
 #### `pruneRuns` —— 回收旧的已结束运行（0.2.4）
 
@@ -245,6 +250,8 @@ confirmExecution: 'ask'   # 'ask' | 'never'
 maxTotalAgents: 200
 maxConcurrency: 13
 subagentModel: ''          # '' 或 'session' 表示跟随调用会话
+autoArchiveSubagents: true # 默认在 actor 释放后归档其子代理会话
+reuseSubagents: false      # 可选：跨已结算 run 复用同名角色
 journalFile: ''            # '' -> ~/.dsh/zcode-workflow/runs.db
 globalWorkflowDir: ''      # '' -> ~/.zcode/workflows
 projectWorkflowDir: ''     # '' -> .zcode/workflows

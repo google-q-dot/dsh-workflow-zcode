@@ -208,7 +208,7 @@ test('tool schemas are object-rooted with declared properties', async () => {
   const run = ctx.registered.find((definition) => definition.name === 'run_zcode_workflow')
   assert.deepEqual(
     Object.keys(run.parameters.properties).sort(),
-    ['args', 'dry_run', 'max_concurrency', 'max_total_agents', 'name', 'path', 'script', 'subagent_model'],
+    ['args', 'dry_run', 'max_concurrency', 'max_total_agents', 'name', 'path', 'reuse_subagents', 'script', 'subagent_model'],
   )
   // script/path are an either-or pair enforced by execute(), not JSON Schema.
   assert.equal(run.parameters.required, undefined)

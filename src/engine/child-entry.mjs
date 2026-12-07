@@ -71,14 +71,26 @@ function createScope(args, askSchemas, runMeta) {
     const persona = typeof raw[0] === 'object' && raw[0] !== null ? raw[0] : raw[1]
     actorSeq += 1
     const siteId = `actor#${actorSeq}`
-    actors.set(siteId, { siteId, name, persona })
+    const state = { siteId, name, persona, closePromise: undefined }
+    actors.set(siteId, state)
     emit({ type: 'actor', siteId, name: name ?? null, persona: persona ?? null })
-    return Object.freeze({ __zcodeActor: true, siteId, name })
+    return Object.freeze({
+      __zcodeActor: true, siteId, name,
+      close() {
+        if (state.closePromise === undefined) {
+          state.closePromise = request({ type: 'actor-close', actorSiteId: siteId }).then(() => undefined)
+        }
+        return state.closePromise
+      },
+    })
   }
 
   const ask = (siteId, actor, instructions) => {
     if (actor === null || typeof actor !== 'object' || actor.__zcodeActor !== true) {
       return Promise.reject(new Error('workflow ask(): the receiver is not an actor created by agent()'))
+    }
+    if (actors.get(actor.siteId)?.closePromise !== undefined) {
+      return Promise.reject(Object.assign(new Error('workflow ask(): the actor is closed'), { code: 'actor_closed' }))
     }
     // The schema belongs to the ASK SITE, decided at compile time, so it travels
     // with the request instead of being guessed by the host.

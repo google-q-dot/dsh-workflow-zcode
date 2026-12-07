@@ -35,6 +35,8 @@ import { createAgentRuntime, createChildProcess, createHostExec, resolveChildAge
 import { jsonSafe } from './src/engine/json.mjs'
 import { createTraceStore } from './src/engine/trace-projection.mjs'
 import { createWorkflowControlService, WorkflowServiceError, ZCODE_SERVICE_NAME } from './src/engine/control-service.mjs'
+import { readWorkflowSessionHistory } from './src/engine/session-history.mjs'
+import { inputHash } from './src/engine/input-hash.mjs'
 
 export const name = 'dsh-workflow-zcode'
 
@@ -54,6 +56,11 @@ export const inject = {
   workingDirectory: { required: false },
   connection: { required: false },
   userQuestions: { required: false },
+  // Archiving a finished subagent session; absent on a Host without the
+  // registry, where auto-archival becomes a safe no-op.
+  workspaceRegistry: { required: false },
+  // Read-only transcript of an archived actor session.
+  sessionQuery: { required: false },
   // Used only to offer the Host's real model catalog on the confirmation card;
   // the plugin still runs without it (manual `provider/model` remains).
   llm: { required: false },
@@ -70,6 +77,10 @@ const DEFAULTS = {
   // agent ceiling. 13 is the dashboard's default; users can change it per run.
   maxConcurrency: 13,
   subagentModel: '',
+  // Release every finished actor's session from the user's list by default.
+  autoArchiveSubagents: true,
+  // Cross-run reuse stays opt-in: a fresh run normally starts clean contexts.
+  reuseSubagents: false,
   globalWorkflowDir: '',
   projectWorkflowDir: '.zcode/workflows',
   journalFile: '',
@@ -88,8 +99,10 @@ function toolParameters(properties, required = []) {
 const DESCRIPTION = `Run a ZCode dynamic workflow: a TypeScript orchestration script that fans work out across subagents.
 
 ZCode authoring surface:
-- \`agent(name, persona)\` creates a NAMED subagent. Its session persists, so later asks on the same actor accumulate context.
+- \`agent(name, persona)\` creates a NAMED subagent. Its session persists, so later asks on the same actor accumulate context. Reuse one handle (or a small fixed set) for a batch of sequential tasks; do not create a new \`agent()\` inside a loop just to make calls.
 - \`await actor.ask<T>(instructions)\` runs one turn. With a \`T\` declared as a local \`interface\`, the value comes back schema-validated; without \`T\` it is the child's final text.
+- \`await actor.close()\` releases that actor early: accepted asks finish in FIFO order, the session is disposed and archived, and later asks fail. Use it when a phase is finished with a role.
+- A fresh run starts clean subagent contexts by default. Pass \`reuse_subagents: true\` to continue a NAMED actor from the most recent settled run in this same calling session when its name and persona match; anonymous actors are always new.
 - \`phase("...")\` declares a phase; \`log("...")\` narrates; \`report(item, artifactId?)\` feeds a declared artifact.
 - \`artifact.markdown(id, text, opts?)\` / \`artifact.file(id, path, opts?)\` publish deliverables (awaitable, catchable).
 - \`artifact.chart|table|metrics|board(id, spec)\` DECLARE a dashboard fed by report() (synchronous, no await).
@@ -139,6 +152,8 @@ export function apply(ctx, config = {}) {
     maxTotalAgents: Number(merged.maxTotalAgents ?? 200),
     maxConcurrency: Number(merged.maxConcurrency ?? 13),
     subagentModel: typeof merged.subagentModel === 'string' ? merged.subagentModel : '',
+    autoArchiveSubagents: merged.autoArchiveSubagents !== false,
+    reuseSubagents: merged.reuseSubagents === true,
     globalWorkflowDir: merged.globalWorkflowDir || join(homedir(), '.zcode', 'workflows'),
     projectWorkflowDir: merged.projectWorkflowDir || '.zcode/workflows',
     journalFile: typeof merged.journalFile === 'string' ? merged.journalFile : '',
@@ -146,6 +161,14 @@ export function apply(ctx, config = {}) {
   }
 
   const journal = openRunJournal(settings)
+  // A crash leaves ownership claims behind. Runs were settled above, so any
+  // claim whose run is terminal is stale and would only block safe cleanup.
+  try {
+    journal.releaseSettledActorSessionLeases?.()
+    journal.releaseSettledRunLeases?.()
+  } catch {
+    // a locked journal must not prevent the plugin from loading
+  }
   ctx.effect?.(() => () => {
     // Abort first: a controller that is still driving a child would keep
     // writing into a journal we are about to close.
@@ -212,8 +235,53 @@ export function apply(ctx, config = {}) {
   })
 
   const store = createTraceStore(journal)
-  registerRunRoutes(ctx, store, {
+
+  const registryOf = () => ctx.get?.('workspaceRegistry') ?? ctx.workspaceRegistry
+  const archiveSubagentSession = async (sessionId, options = {}) => {
+    const registry = registryOf()
+    if (typeof registry?.archiveSession !== 'function') {
+      throw new Error('workspaceRegistry.archiveSession is unavailable on this Host')
+    }
+    return registry.archiveSession(sessionId, { stopActivity: options.stopActivity === true })
+  }
+  // A lease, not a process-wide mutex: the SQLite row is the cross-process
+  // claim, so a resume in another Host cannot race an archive for the session.
+  const withActorSessionSafetyLock = async (sessionId, operation) => {
+    if (typeof journal.claimActorSession !== 'function') return { acquired: false }
+    const token = `cleanup:${randomUUID()}`
+    const lease = journal.claimActorSession({ sessionId, runId: null, token })
+    if (lease?.token !== token) return { acquired: false }
+    try {
+      return { acquired: true, value: await operation() }
+    } finally {
+      try {
+        journal.releaseActorSession(token)
+      } catch {
+        // A failed release is visible as a stale lease, not as data loss.
+      }
+    }
+  }
+
+  const control = createWorkflowControlService({
+    journal,
     activeRuns,
+    launcher: {
+      resume: (runId, overrides) => startResumeFromUi({ ctx, settings, journal, tracking, runId, overrides }),
+    },
+    configure: (runId, overrides) => updateRunSettingsOnly({ ctx, journal, tracking, runId, overrides }),
+    sessionPolicy: {
+      get: (sessionId) => journal.isSessionAutoApproved(sessionId),
+      set: (sessionId, enabled) => journal.setSessionAutoApprove(sessionId, enabled),
+    },
+    archiveSubagentSession,
+    withActorSessionSafetyLock,
+  })
+
+  registerRunRoutes(ctx, store, {
+    journal,
+    activeRuns,
+    archiveSettledSubagents: (args) => control.archiveSettledSubagents(args),
+    deleteRun: (args) => control.deleteRun(args),
     sessionPolicy: {
       get: (sessionId) => journal.isSessionAutoApproved(sessionId),
       set: (sessionId, enabled) => journal.setSessionAutoApprove(sessionId, enabled),
@@ -231,18 +299,6 @@ export function apply(ctx, config = {}) {
   // The optional public contract for other plugins (notably dsh-mcp-bridge).
   // `ctx.provide` unregisters it with this plugin's fiber; the bridge never
   // imports this package, it only probes the service name.
-  const control = createWorkflowControlService({
-    journal,
-    activeRuns,
-    launcher: {
-      resume: (runId, overrides) => startResumeFromUi({ ctx, settings, journal, tracking, runId, overrides }),
-    },
-    configure: (runId, overrides) => updateRunSettingsOnly({ ctx, journal, tracking, runId, overrides }),
-    sessionPolicy: {
-      get: (sessionId) => journal.isSessionAutoApproved(sessionId),
-      set: (sessionId, enabled) => journal.setSessionAutoApprove(sessionId, enabled),
-    },
-  })
   if (typeof ctx.provide === 'function') ctx.provide(ZCODE_SERVICE_NAME, control)
 }
 
@@ -283,6 +339,12 @@ function defineRunTool(ctx, settings, journal, tracking) {
       dry_run: {
         type: 'boolean',
         description: 'Compile and report diagnostics, phases and the subagent/command inventory without running anything.',
+      },
+      reuse_subagents: {
+        type: 'boolean',
+        description:
+          'Reuse a named actor session from the most recent settled run in this same calling session when its name and '
+          + 'persona match. Default false: a new run starts with clean, independent subagent contexts.',
       },
     }),
     output: {
@@ -465,25 +527,43 @@ async function resumeWorkflowTool(ctx, settings, journal, tracking, args, exec) 
       .map((actor) => [`${actor.siteId}@${actor.ordinal}`, actor.sessionId]),
   )
 
-  journal.markResumed(runId)
-  journal.appendEvent(runId, 'run-resumed', {
-    resumeCount: run.resumeCount + 1,
-    sessions: resumeSessions.size,
-  })
+  if (tracking.activeRuns?.has(runId) === true) {
+    return { error: { code: 'workflow_run_busy', message: `run \`${runId}\` is already executing in this host` } }
+  }
+  const ownerToken = `${process.pid}:${randomUUID()}`
+  if (typeof journal.takeRunLease === 'function' && journal.takeRunLease(runId, ownerToken) !== true) {
+    return { error: { code: 'workflow_run_busy', message: `run \`${runId}\` is already owned by another live workflow host` } }
+  }
+  try {
+    journal.markResumed(runId)
+    journal.appendEvent(runId, 'run-resumed', {
+      resumeCount: run.resumeCount + 1,
+      sessions: resumeSessions.size,
+    })
+  } catch (error) {
+    journal.releaseRun?.(runId, ownerToken)
+    throw error
+  }
 
-  return executeCompiledRun({
-    ctx, settings, journal, tracking, exec,
-    runId,
-    cwd: run.cwd ?? (await workingDirectoryOf(ctx, exec)),
-    workflowId: run.name ?? 'zcode-workflow',
-    sourcePath: null,
-    args: run.args ?? {},
-    plan: effectivePlan,
-    diagnostics: [],
-    replay: true,
-    allowRehydrate: args?.allow_rehydrate === true,
-    resumeSessions,
-  })
+  try {
+    return await executeCompiledRun({
+      ctx, settings, journal, tracking, exec,
+      runId,
+      cwd: run.cwd ?? (await workingDirectoryOf(ctx, exec)),
+      workflowId: run.name ?? 'zcode-workflow',
+      sourcePath: null,
+      args: run.args ?? {},
+      plan: effectivePlan,
+      diagnostics: [],
+      replay: true,
+      allowRehydrate: args?.allow_rehydrate === true,
+      resumeSessions,
+      ownerToken,
+    })
+  } catch (error) {
+    journal.releaseRun?.(runId, ownerToken)
+    throw error
+  }
 }
 
 /**
@@ -534,8 +614,20 @@ async function startResumeFromUi({ ctx, settings, journal, tracking, runId, over
     ?? { id: run.parentSessionId }
   const directory = run.cwd ?? await workingDirectoryOf(ctx, { agent: parent })
 
-  journal.markResumed(runId)
-  journal.appendEvent(runId, 'run-resumed', { resumeCount: run.resumeCount + 1, sessions: resumeSessions.size, origin: 'ui' })
+  if (tracking.activeRuns?.has(runId) === true) {
+    throw new Error(`run \`${runId}\` is already executing in this host`)
+  }
+  const ownerToken = `${process.pid}:${randomUUID()}`
+  if (typeof journal.takeRunLease === 'function' && journal.takeRunLease(runId, ownerToken) !== true) {
+    throw new Error(`run \`${runId}\` is already owned by another live workflow host`)
+  }
+  try {
+    journal.markResumed(runId)
+    journal.appendEvent(runId, 'run-resumed', { resumeCount: run.resumeCount + 1, sessions: resumeSessions.size, origin: 'ui' })
+  } catch (error) {
+    journal.releaseRun?.(runId, ownerToken)
+    throw error
+  }
 
   const execution = executeCompiledRun({
     ctx, settings, journal, tracking,
@@ -550,10 +642,12 @@ async function startResumeFromUi({ ctx, settings, journal, tracking, runId, over
     replay: true,
     allowRehydrate: overrides.allowRehydrate === true,
     resumeSessions,
+    ownerToken,
   })
   // The route has already returned; a failure must still land on the run row.
   Promise.resolve(execution).catch((error) => {
     try {
+      journal.releaseRun?.(runId, ownerToken)
       journal.settleRun(runId, {
         status: RUN_STATUS.failed,
         failure: { message: messageOf(error), code: 'background_resume_failed' },
@@ -953,6 +1047,7 @@ async function runWorkflowTool(ctx, settings, journal, tracking, args, exec) {
     ctx, settings, journal, tracking, exec,
     runId, cwd: directory, workflowId, sourcePath, args: resolvedArgs, plan, diagnostics,
     replay: false,
+    reuseSubagents: args?.reuse_subagents === true || settings.reuseSubagents === true,
   })
 }
 
@@ -965,7 +1060,8 @@ async function runWorkflowTool(ctx, settings, journal, tracking, args, exec) {
  */
 export function journalEventSink(journal, runId) {
   return (event) => {
-    if (event?.type !== 'actor-created' && event?.type !== 'actor-resumed' && event?.type !== 'actor-rehydrated') return
+    if (event?.type !== 'actor-created' && event?.type !== 'actor-resumed'
+      && event?.type !== 'actor-rehydrated' && event?.type !== 'actor-reused') return
     try {
       journal.appendEvent(runId, event.type, event)
     } catch {
@@ -1469,13 +1565,43 @@ function scriptHashOf(code) {
 async function executeCompiledRun({
   ctx, settings, journal, tracking, exec,
   runId, cwd, workflowId, sourcePath, args, plan, diagnostics,
-  replay, allowRehydrate = false, resumeSessions,
+  replay, allowRehydrate = false, resumeSessions, reuseSubagents = false, ownerToken: providedOwnerToken,
 }) {
   const directory = cwd
   const resolvedArgs = args
   const parentAgent = exec.agent
   const maxTotalAgents = Number(plan.maxTotalAgents ?? maxAgentsFor(settings, resolvedArgs))
   const maxConcurrency = Number(plan.maxConcurrency ?? settings.maxConcurrency ?? 13)
+
+  // One ownership token for this attempt. It claims the run and every actor
+  // session the attempt creates or reuses, so cleanup in another process can
+  // never archive work that is being started here.
+  // A resume claims the run lease BEFORE it rewrites the row, so two callers
+  // cannot both pass the status check and one later fail the other's run.
+  const ownerToken = providedOwnerToken ?? `${process.pid}:${randomUUID()}`
+  let runLeaseHeld = providedOwnerToken !== undefined
+  const sessionToken = (sessionId) => `${ownerToken}:${sessionId}`
+  const acquireSession = (sessionId) => {
+    if (typeof journal.claimActorSession !== 'function') return true
+    const lease = journal.claimActorSession({ sessionId, runId, token: sessionToken(sessionId) })
+    return lease?.token === sessionToken(sessionId)
+  }
+  const releaseSession = (sessionId) => journal.releaseActorSession?.(sessionToken(sessionId))
+  const reused = new Set()
+  const reuseActorSession = reuseSubagents !== true
+    ? undefined
+    : ({ name, persona }) => selectReusableActorSession({
+      journal,
+      parentSessionId: parentAgent.id,
+      runId,
+      name,
+      persona,
+      used: reused,
+      claim: (sessionId) => {
+        const lease = journal.claimActorSession({ sessionId, runId, token: sessionToken(sessionId) })
+        return lease?.token === sessionToken(sessionId)
+      },
+    })
 
   /**
    * Token ledger shared by the adapter (which sees each assistant message) and
@@ -1527,6 +1653,14 @@ async function executeCompiledRun({
   let tracked = false
   let gracefulClose = false
   try {
+  // The lease is taken inside the cleanup boundary: setup below can fail before
+  // the run ever starts, and a leaked lease would block its own resume.
+  if (!runLeaseHeld) {
+    if (typeof journal.takeRunLease === 'function' && journal.takeRunLease(runId, ownerToken) !== true) {
+      throw new Error(`run \`${runId}\` is already owned by another live workflow host`)
+    }
+    runLeaseHeld = true
+  }
   // A child has no model of its own: it inherits the caller's committed request.
   agentRuntime = createAgentRuntime({
     ctx,
@@ -1537,6 +1671,10 @@ async function executeCompiledRun({
     signal: controller.signal,
     agentOptions,
     usageSink,
+    autoArchiveSubagents: settings.autoArchiveSubagents !== false,
+    acquireSession,
+    releaseSession,
+    ...(reuseActorSession === undefined ? {} : { reuseActorSession }),
   })
 
   // The registration is the live surface a UI `configure` reaches. It is
@@ -1703,7 +1841,9 @@ async function executeCompiledRun({
     // a spawned child's run permanently pending/running after cleanup.
     try {
       const row = journal.getRun(runId)
-      if (row?.status === RUN_STATUS.pending || row?.status === RUN_STATUS.running) {
+      // Only this attempt may settle the row: a lease refusal means another
+      // host is driving it, and its state must not be overwritten from here.
+      if (runLeaseHeld && (row?.status === RUN_STATUS.pending || row?.status === RUN_STATUS.running)) {
         const cancelled = controller.signal.aborted
         journal.settleRun(runId, {
           status: cancelled ? RUN_STATUS.cancelled : RUN_STATUS.failed,
@@ -1737,6 +1877,11 @@ async function executeCompiledRun({
       }
     }
     try { await agentRuntime?.close?.() } catch { /* host may be unloading */ }
+    // Actor sessions are released by the runtime; the run lease goes last so a
+    // cleanup never sees a half-released attempt as free work.
+    if (runLeaseHeld) {
+      try { journal.releaseRun?.(runId, ownerToken) } catch { /* journal may be closing */ }
+    }
     exec.signal?.removeEventListener('abort', onAbort)
     if (tracked) tracking.untrackRun(runId, parentAgent.id)
   }
@@ -1760,7 +1905,9 @@ function sessionOf(ctx, agent) {
  * routes keep that shape and project it from journal rows. That is deliberate:
  * the sidebar keeps working while the engine underneath changes.
  */
-function registerRunRoutes(ctx, store, { activeRuns, launcher, sessionPolicy } = {}) {
+function registerRunRoutes(ctx, store, {
+  journal, activeRuns, launcher, sessionPolicy, archiveSettledSubagents, deleteRun,
+} = {}) {
   ctx.inject?.(['connection'], (connectionCtx) => {
     const connection = connectionCtx.get?.('connection') ?? connectionCtx.connection
     const register = connection?.fetch?.register
@@ -1887,6 +2034,55 @@ function registerRunRoutes(ctx, store, { activeRuns, launcher, sessionPolicy } =
     })
 
     connectionCtx.effect?.(() => register({
+      path: '/api/dsh-workflow-zcode/actor-history',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          const body = await request.json().catch(() => ({}))
+          const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : ''
+          if (sessionId === '') {
+            return json({ ok: false, error: { code: 'bad-request', message: 'a sessionId is required' } })
+          }
+          const value = await readWorkflowSessionHistory({
+            sessionQuery: connectionCtx.get?.('sessionQuery') ?? ctx.get?.('sessionQuery') ?? ctx.sessionQuery,
+            journal,
+            runId: body?.runId,
+            childSessionId: body?.childSessionId,
+            sessionId,
+          })
+          return json({ ok: true, value: jsonSafe(value) })
+        } catch (error) {
+          return json({
+            ok: false,
+            error: { code: error?.code ?? 'history-failed', message: messageOf(error) },
+          })
+        }
+      },
+    }), 'dsh-workflow-zcode: actor history route')
+
+    connectionCtx.effect?.(() => register({
+      path: '/api/dsh-workflow-zcode/archive-settled',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          const body = await request.json().catch(() => ({}))
+          return json({
+            ok: true,
+            value: jsonSafe(await archiveSettledSubagents?.({
+              runId: body?.runId,
+              sessionId: body?.sessionId,
+              dryRun: body?.dryRun !== false,
+            })),
+          })
+        } catch (error) {
+          return json({ ok: false, error: { code: 'archive-failed', message: messageOf(error) } })
+        }
+      },
+    }), 'dsh-workflow-zcode: archive-settled route')
+
+    connectionCtx.effect?.(() => register({
       path: '/api/dsh-workflow-zcode/delete',
       methods: ['POST'],
       requestBody: 'buffered',
@@ -1902,6 +2098,16 @@ function registerRunRoutes(ctx, store, { activeRuns, launcher, sessionPolicy } =
           if (run === undefined) return json({ ok: false, error: { code: 'unknown-run', message: `no run \`${runId}\`` } })
           if (run.status === 'running' || run.status === 'pending') {
             return json({ ok: false, error: { code: 'running', message: `run \`${runId}\` is ${run.status}` } })
+          }
+          // Delete through the service so the actor sessions are archived first
+          // and the row is removed conditionally; the run's own parent is the
+          // default scope when the panel did not send one.
+          if (typeof deleteRun === 'function') {
+            const sessionId = typeof body?.sessionId === 'string' && body.sessionId !== ''
+              ? body.sessionId
+              : run.parentSessionId
+            const value = await deleteRun({ runId, sessionId })
+            return json({ ok: true, value: jsonSafe({ ...value, runId }) })
           }
           const deleted = store.deleteRun === undefined ? false : await store.deleteRun(runId)
           return json({ ok: true, value: { deleted, runId } })
@@ -2215,6 +2421,41 @@ async function workingDirectoryOf(ctx, exec) {
   return process.cwd()
 }
 
+/**
+ * Pick one reusable named actor session from the most recent settled runs of
+ * the same calling session. The caller supplies the atomic claim: an already
+ * owned or concurrently claimed session is skipped, never shared.
+ *
+ * Anonymous actors, a different calling session, a different persona, a live
+ * run, or a session already used in this run all yield `undefined`.
+ */
+function selectReusableActorSession({
+  journal,
+  parentSessionId,
+  runId,
+  name,
+  persona,
+  used = new Set(),
+  claim = () => true,
+}) {
+  if (typeof name !== 'string' || name.trim() === '') return undefined
+  if (typeof parentSessionId !== 'string' || parentSessionId === '') return undefined
+  if (typeof journal?.listRuns !== 'function' || typeof journal?.listActors !== 'function') return undefined
+  const target = inputHash({ name, persona: persona ?? null })
+  const runs = journal.listRuns({ parentSessionId, limit: 256 })
+  for (const run of runs) {
+    if (run.id === runId || !['completed', 'failed', 'cancelled'].includes(run.status)) continue
+    for (const actor of journal.listActors(run.id)) {
+      if (!actor.sessionId || used.has(actor.sessionId) || actor.name !== name) continue
+      if (inputHash({ name: actor.name, persona: actor.persona ?? null }) !== target) continue
+      if (claim(actor.sessionId) === false) continue
+      used.add(actor.sessionId)
+      return actor.sessionId
+    }
+  }
+  return undefined
+}
+
 function messageOf(error) {
   return error instanceof Error ? error.message : String(error)
 }
@@ -2230,4 +2471,5 @@ export {
   // Exported for the cross-plugin confirmation test: the bridge answers this
   // exact `userQuestions.ask` call through dsh_respond_interaction.
   confirmWorkflowExecution,
+  selectReusableActorSession,
 }

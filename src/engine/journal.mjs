@@ -173,6 +173,21 @@ CREATE TABLE IF NOT EXISTS dwf_session_policy (
   auto_approve integer not null default 0,
   time_updated integer not null
 );
+CREATE TABLE IF NOT EXISTS dwf_actor_lease (
+  session_id text primary key,
+  owner_token text not null,
+  run_id text,
+  actor_site_id text,
+  actor_ordinal integer,
+  time_claimed integer not null
+);
+CREATE UNIQUE INDEX IF NOT EXISTS dwf_actor_lease_owner ON dwf_actor_lease(owner_token);
+CREATE TABLE IF NOT EXISTS dwf_run_lease (
+  run_id text primary key,
+  owner_token text not null,
+  time_claimed integer not null
+);
+CREATE UNIQUE INDEX IF NOT EXISTS dwf_run_lease_owner ON dwf_run_lease(owner_token);
 `
 
 const now = () => Date.now()
@@ -253,6 +268,18 @@ function ensureColumn(db, table, column, definition) {
   if (columns.some((entry) => entry.name === column)) return
   db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)
 }
+/** Whether a lease token's owning process still exists. */
+function leaseOwnerAlive(token) {
+  const pid = Number.parseInt(String(token).split(':')[0], 10)
+  if (!Number.isSafeInteger(pid) || pid <= 0) return true // unknown owner: never steal
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error?.code === 'EPERM'
+  }
+}
+
 const json = (value) => (value === undefined ? null : JSON.stringify(value))
 const parse = (text) => {
   if (text === null || text === undefined) return undefined
@@ -381,6 +408,31 @@ export function openJournal({ file = ':memory:', artifactStore } = {}) {
       (session_id, auto_approve, time_updated) VALUES (?,?,?)
       ON CONFLICT(session_id) DO UPDATE SET
         auto_approve = excluded.auto_approve, time_updated = excluded.time_updated`),
+    findActorBySession: db.prepare(
+      'SELECT * FROM dwf_actor WHERE session_id = ? ORDER BY id DESC LIMIT 1',
+    ),
+    findActorByRunId: db.prepare(
+      'SELECT * FROM dwf_actor WHERE run_id = ? AND session_id = ? ORDER BY id LIMIT 1',
+    ),
+    findActorRunBySession: db.prepare(`SELECT r.* FROM dwf_run r
+      WHERE r.id = (SELECT a.run_id FROM dwf_actor a WHERE a.session_id = ? ORDER BY a.id LIMIT 1)`),
+    insertSessionLease: db.prepare(`INSERT INTO dwf_actor_lease
+      (session_id, owner_token, run_id, actor_site_id, actor_ordinal, time_claimed)
+      VALUES (?,?,?,?,?,?)
+      ON CONFLICT(session_id) DO NOTHING`),
+    selectSessionLease: db.prepare('SELECT * FROM dwf_actor_lease WHERE session_id = ?'),
+    selectSessionLeaseByOwner: db.prepare('SELECT * FROM dwf_actor_lease WHERE owner_token = ?'),
+    deleteSessionLease: db.prepare('DELETE FROM dwf_actor_lease WHERE owner_token = ?'),
+    listSessionLeases: db.prepare('SELECT * FROM dwf_actor_lease ORDER BY session_id'),
+    insertRunLease: db.prepare(`INSERT INTO dwf_run_lease
+      (run_id, owner_token, time_claimed) VALUES (?,?,?)
+      ON CONFLICT(run_id) DO NOTHING`),
+    selectRunLease: db.prepare('SELECT * FROM dwf_run_lease WHERE run_id = ?'),
+    deleteRunLease: db.prepare('DELETE FROM dwf_run_lease WHERE owner_token = ?'),
+    listRunLeases: db.prepare('SELECT * FROM dwf_run_lease ORDER BY run_id'),
+    deleteRunIfSettled: db.prepare(
+      "DELETE FROM dwf_run WHERE id = ? AND status IN ('completed','failed','cancelled')",
+    ),
   }
 
   const mapRun = (row) => (row === undefined ? undefined : {
@@ -413,6 +465,15 @@ export function openJournal({ file = ':memory:', artifactStore } = {}) {
     resolvedModel: row.resolved_model,
     sessionId: row.session_id,
     tokens: row.tokens ?? 0,
+  })
+
+  const mapLease = (row) => ({
+    sessionId: row.session_id,
+    token: row.owner_token,
+    runId: row.run_id,
+    siteId: row.actor_site_id,
+    ordinal: row.actor_ordinal,
+    claimedAt: row.time_claimed,
   })
 
   const mapNode = (row) => ({
@@ -532,8 +593,20 @@ export function openJournal({ file = ':memory:', artifactStore } = {}) {
 
     /** Delete one run and everything hanging off it (FKs cascade). */
     deleteRun(id) {
-      const result = db.prepare('DELETE FROM dwf_run WHERE id = ?').run(id)
-      return Number(result?.changes ?? 0) > 0
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        const result = db.prepare('DELETE FROM dwf_run WHERE id = ?').run(id)
+        const deleted = Number(result?.changes ?? 0) > 0
+        if (deleted) {
+          db.prepare('DELETE FROM dwf_actor_lease WHERE run_id = ?').run(id)
+          db.prepare('DELETE FROM dwf_run_lease WHERE run_id = ?').run(id)
+        }
+        db.exec('COMMIT')
+        return deleted
+      } catch (error) {
+        try { db.exec('ROLLBACK') } catch { /* rollback is best effort */ }
+        throw error
+      }
     },
 
     /**
@@ -662,8 +735,13 @@ export function openJournal({ file = ':memory:', artifactStore } = {}) {
             continue
           }
         }
-        const deleted = this.deleteRun(run.id)
-        if (deleted) {
+          // Delete only while the row is STILL terminal. A resume can reopen it
+        // during artifact cleanup, and deleting it then would destroy live work.
+        const deleted = Number(statements.deleteRunIfSettled.run(run.id)?.changes ?? 0) > 0
+        if (!deleted) {
+          runs.push({ ...summary, deleted: false, error: 'the run became live again; its journal row was kept' })
+          continue
+        } else {
           deletedCount += 1
           // The store reports what it actually removed; the measured size is
           // only a fallback for a journal without an artifact store.
@@ -700,8 +778,16 @@ export function openJournal({ file = ':memory:', artifactStore } = {}) {
     reconcileInterruptedRuns({ code = 'host_restart', reason = 'the host stopped before this run finished; it can be resumed' } = {}) {
       if (closed) return { runs: 0, nodes: 0 }
       const live = statements.listLiveRuns.all()
+      const leases = new Map(statements.listRunLeases.all().map((lease) => [lease.run_id, lease.owner_token]))
       let nodes = 0
       for (const row of live) {
+        const ownerToken = leases.get(row.id)
+        if (ownerToken !== undefined) {
+          const pid = Number.parseInt(String(ownerToken).split(':')[0], 10)
+          // A run owned by another LIVE host process keeps running; only this
+          // process's own lost runs, dead owners, or unowned rows are settled.
+          if (Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid && leaseOwnerAlive(ownerToken)) continue
+        }
         const at = now()
         const failure = json({ code, message: reason })
         const changed = statements.failRunningNodes.run(failure, at, row.id)
@@ -723,6 +809,153 @@ export function openJournal({ file = ':memory:', artifactStore } = {}) {
 
     listActors(runId) {
       return statements.listActors.all(runId).map(mapActor)
+    },
+
+    /** Every pending/running run row, oldest first. */
+    listLiveRuns() {
+      return statements.listLiveRuns.all().map(mapRun)
+    },
+
+    /** The actor row that owns one subagent session, newest first. */
+    findActorBySessionId(sessionId) {
+      const row = statements.findActorBySession.get(sessionId)
+      return row === undefined ? undefined : { ...mapActor(row), runId: row.run_id }
+    },
+
+    /** The actor row for one run and session, or undefined when it is foreign. */
+    findActor(runId, sessionId) {
+      const row = statements.findActorByRunId.get(runId, sessionId)
+      return row === undefined ? undefined : { ...mapActor(row), runId: row.run_id }
+    },
+
+    /** The run that recorded one actor session, when it still exists. */
+    findActorRun(sessionId) {
+      const row = statements.findActorRunBySession.get(sessionId)
+      return row === undefined ? undefined : mapRun(row)
+    },
+
+    /** Atomically claim a session for one actor, or report the current holder. */
+    claimActorSession({ sessionId, runId = null, siteId = null, ordinal = null, token }) {
+      statements.insertSessionLease.run(sessionId, token, runId, siteId, ordinal, now())
+      const row = statements.selectSessionLease.get(sessionId)
+      return row === undefined ? undefined : mapLease(row)
+    },
+
+    /** Release a claim, but only when the token still holds it. */
+    releaseActorSession(token) {
+      return Number(statements.deleteSessionLease.run(token)?.changes ?? 0) > 0
+    },
+
+    /** The current claim on one session, or undefined when it is free. */
+    getActorSessionLease(sessionId) {
+      const row = statements.selectSessionLease.get(sessionId)
+      return row === undefined ? undefined : mapLease(row)
+    },
+
+    listActorSessionLeases() {
+      return statements.listSessionLeases.all().map(mapLease)
+    },
+
+    /** Atomically mark a run as owned by this host process. */
+    claimRun(runId, token) {
+      statements.insertRunLease.run(runId, token, now())
+      return statements.selectRunLease.get(runId) !== undefined
+    },
+
+    /** Release a run claim when this process still holds it. */
+    releaseRun(runId, token) {
+      const row = statements.selectRunLease.get(runId)
+      if (row === undefined || row.owner_token !== token) return false
+      return Number(statements.deleteRunLease.run(token)?.changes ?? 0) > 0
+    },
+
+    /**
+     * Take the run lease, replacing a lease left by a settled attempt. A live
+     * non-terminal run held by another token is never stolen.
+     */
+    takeRunLease(runId, token) {
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        const row = statements.selectRunLease.get(runId)
+        if (row !== undefined && row.owner_token === token) {
+          db.exec('COMMIT')
+          return true
+        }
+        if (row !== undefined) {
+          const run = statements.selectRun.get(runId)
+          const settled = run !== undefined && PRUNABLE_STATUS.has(run.status)
+          // A lease whose owning process is gone is stale even if its row was
+          // left saying `running` (a crashed host). A live owner is never
+          // pre-empted, whatever the row says.
+          if (!settled && leaseOwnerAlive(row.owner_token)) {
+            db.exec('ROLLBACK')
+            return false
+          }
+          db.prepare('DELETE FROM dwf_run_lease WHERE run_id = ?').run(runId)
+        }
+        statements.insertRunLease.run(runId, token, now())
+        db.exec('COMMIT')
+        return true
+      } catch (error) {
+        try { db.exec('ROLLBACK') } catch { /* rollback is best effort */ }
+        throw error
+      }
+    },
+
+    getRunLease(runId) {
+      const row = statements.selectRunLease.get(runId)
+      return row === undefined ? undefined : { runId: row.run_id, token: row.owner_token, claimedAt: row.time_claimed }
+    },
+
+    listRunLeases() {
+      return statements.listRunLeases.all().map((row) => ({
+        runId: row.run_id,
+        token: row.owner_token,
+        claimedAt: row.time_claimed,
+      }))
+    },
+
+    /** Release every session claim a run's actors still hold. */
+    releaseActorSessionLeasesForRun(runId) {
+      return Number(db.prepare('DELETE FROM dwf_actor_lease WHERE run_id = ?').run(runId)?.changes ?? 0)
+    },
+
+    /**
+     * Release claims whose run is already terminal or no longer exists. A
+     * crashed host or a delete interrupted between its two statements leaves
+     * these behind; a live resume marks its run `running` before claiming.
+     */
+    releaseSettledActorSessionLeases() {
+      return Number(db.prepare(`DELETE FROM dwf_actor_lease
+        WHERE run_id IS NULL
+          OR NOT EXISTS (SELECT 1 FROM dwf_run r WHERE r.id = dwf_actor_lease.run_id)
+          OR run_id IN (SELECT id FROM dwf_run WHERE status IN ('completed','failed','cancelled'))`)
+        .run()?.changes ?? 0)
+    },
+
+    /** Release run-ownership rows whose run is terminal or no longer exists. */
+    releaseSettledRunLeases() {
+      return Number(db.prepare(`DELETE FROM dwf_run_lease
+        WHERE NOT EXISTS (SELECT 1 FROM dwf_run r WHERE r.id = dwf_run_lease.run_id)
+          OR run_id IN (SELECT id FROM dwf_run WHERE status IN ('completed','failed','cancelled'))`)
+        .run()?.changes ?? 0)
+    },
+
+    /** Delete one run only while it is still terminal (atomic). */
+    deleteRunIfSettled(id) {
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        const deleted = Number(statements.deleteRunIfSettled.run(id)?.changes ?? 0) > 0
+        if (deleted) {
+          db.prepare('DELETE FROM dwf_actor_lease WHERE run_id = ?').run(id)
+          db.prepare('DELETE FROM dwf_run_lease WHERE run_id = ?').run(id)
+        }
+        db.exec('COMMIT')
+        return deleted
+      } catch (error) {
+        try { db.exec('ROLLBACK') } catch { /* rollback is best effort */ }
+        throw error
+      }
     },
 
     putNode({ runId, siteId, ordinal, kind, actorSiteId, actorOrdinal, actorSeq, inputHash, input, status, result, error, stats, messageBoundary, artifactId }) {
